@@ -7,6 +7,10 @@ All notable changes to KIPP are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- `kipp overlaps` (#86): lists entity pairs that cover the same ground, from
+  where each current fact's nearest fact on another entity sits. It suggests a
+  merge or a fold, and reports parent facts that may belong on a topic entity
+  separately. It's read-only and uses the stored fact vectors, with no model load.
 - `bench/longmemeval/run_retrieval.py` and `docs/benchmarks.md`: LongMemEval
   retrieval recall (no LLM) for MiniLM, bge-small and bge-base, on capture's
   round text and on user messages alone.

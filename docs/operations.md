@@ -54,6 +54,7 @@ your MCP client's `env` block, and `~/.config/kipp/env` for the timers.
 ```bash
 kipp expire                  # delete events past 30 days and facts past their expiry date
 kipp oversized               # list entities over 30 current facts, all domains
+kipp overlaps                # list entities that cover the same ground, all domains
 kipp split-plan ID -o p.json # group an entity's facts into topic entities
 kipp split-apply p.json      # move them (dry run; --apply to write)
 kipp compact                 # lossy: delete all but each entity's top 20 facts
@@ -167,6 +168,35 @@ follows parent links except `children` in `kipp get` and `memory_get`.
 
 `compact` still exists but deletes facts, so nothing schedules it. Use it
 only after a backup, and only when losing the lowest-scored facts is fine.
+
+### Finding overlapping entities
+
+```bash
+kipp overlaps                          # every domain
+kipp overlaps --domain dev --json
+```
+
+Two entities can end up about the same thing: two ids for one project, a
+renamed entity, a topic entity created without `parent`. Search then splits its
+votes between them and recall suffers. `kipp overlaps` only reads. For every
+current fact it finds the most similar fact on another entity in the same
+domain, using the stored fact vectors, so it loads no model and takes a few
+seconds. If that neighbour reaches cosine 0.6 (`--threshold`), the fact
+counts towards the neighbour's entity.
+
+- **Overlapping entities:** a pair is listed when at least 2 (`--min-facts`)
+  of one entity's facts count towards the other, and that's at least half
+  (`--min-overlap 0.5`) of its current facts. Both sides over the line:
+  merge them. One side: fold it into the other, or make it a topic entity
+  of it.
+- **Parent facts nearest a topic entity:** a topic entity's facts sitting
+  close to its parent's is expected, so those pairs are listed separately.
+  What's counted is the parent's facts whose nearest neighbour is on the
+  topic. Those may belong on the topic: move them with `memory_move`.
+
+Each pair shows up to three of its strongest fact matches. Nothing is changed:
+merge with `memory_move` (or `kipp split-apply`), then delete the emptied
+entity. A domain without fact points needs `kipp reindex` first.
 
 ## Recall evaluation
 

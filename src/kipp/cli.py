@@ -547,6 +547,81 @@ def oversized(domain: str, threshold: int):
         click.echo(f"{n:>5}  {d:<9} {eid}")
 
 
+def _clip(text: str, width: int = 100) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= width else text[: width - 1] + "…"
+
+
+@main.command()
+@click.option(
+    "--domain", type=click.Choice([*DOMAINS, "all"]), default="all",
+    show_default=True, help="Domain to check, or 'all'.",
+)
+@click.option(
+    "--min-overlap", type=click.FloatRange(0, 1), default=0.5, show_default=True,
+    help="Report a pair when this share of one entity's facts is nearest the other.",
+)
+@click.option(
+    "--threshold", type=click.FloatRange(-1, 1), default=0.6, show_default=True,
+    help="Cosine a fact's nearest neighbour must reach to count.",
+)
+@click.option(
+    "--min-facts", type=click.IntRange(min=1), default=2, show_default=True,
+    help="Matching facts needed before a share counts.",
+)
+@click.option("--limit", type=click.IntRange(min=1), default=20, show_default=True, help="Pairs to show per section.")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, limit: int, as_json: bool):
+    """List entities that cover the same ground. Read-only.
+
+    A fact counts towards entity B when its most similar fact elsewhere in
+    the domain is on B. Pairs where most of one side's facts count towards
+    the other are candidates to merge, or to fold one into the other as a
+    topic entity. Parent/topic pairs are listed separately: parent facts
+    nearest the topic may belong on it. Uses the stored fact vectors.
+    """
+    import json as json_mod
+
+    from kipp.overlaps import entity_parents, find_overlaps, load_fact_index
+
+    client = get_client()
+    found = []
+    for d in _resolve_domains(domain):
+        index = load_fact_index(client, d)
+        if index is None:
+            click.echo(f"{d}: no fact index, run `kipp reindex --domain {d}`.", err=True)
+            continue
+        found += find_overlaps(
+            d, index, entity_parents(client, d),
+            threshold=threshold, min_overlap=min_overlap, min_facts=min_facts,
+        )
+    pairs = sorted((o for o in found if o.kind == "overlap"), key=lambda o: -o.score)[:limit]
+    parents = sorted((o for o in found if o.kind == "parent"), key=lambda o: -o.a_votes)[:limit]
+
+    if as_json:
+        click.echo(json_mod.dumps(
+            [o.to_dict(min_overlap) for o in pairs + parents], indent=2, ensure_ascii=False,
+        ))
+        return
+    if not pairs and not parents:
+        click.echo("No overlapping entities found.")
+        return
+    for title, group in (("Overlapping entities", pairs), ("Parent facts nearest a topic entity", parents)):
+        if not group:
+            continue
+        click.echo(f"{title}:")
+        for o in group:
+            click.echo(
+                f"\n  {o.domain:<9} {o.a} ({o.a_votes}/{o.a_facts}, {o.a_share:.0%})"
+                f"  <->  {o.b} ({o.b_votes}/{o.b_facts}, {o.b_share:.0%})"
+            )
+            click.echo(f"  {'':<9} suggest: {o.suggestion(min_overlap)}")
+            for m in o.examples:
+                click.echo(f"  {'':<9} {m.score:.2f}  {_clip(m.text)}")
+                click.echo(f"  {'':<9}       ~ {_clip(m.other)}")
+        click.echo()
+
+
 @main.command(name="split-plan")
 @click.argument("entity_id")
 @click.option("--domain", type=click.Choice(DOMAINS), default="shared", show_default=True)
