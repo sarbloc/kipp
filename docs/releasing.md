@@ -51,3 +51,7 @@ bump the version and release again.
 
   The first successful publish creates the project. After that, the publisher
   appears under the project's *Publishing* settings.
+- **Branch protection (optional):** `.github/workflows/test.yml` runs the
+  suite on every pull request and push to `main`. To make merges wait for
+  it, add a ruleset or protection rule on `main` that requires the
+  `test (Python 3.11)` and `test (Python 3.12)` checks.
