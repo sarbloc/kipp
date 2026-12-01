@@ -196,7 +196,9 @@ counts towards the neighbour's entity.
 
 Each pair shows up to three of its strongest fact matches. Nothing is changed:
 merge with `memory_move` (or `kipp split-apply`), then delete the emptied
-entity. A domain without fact points needs `kipp reindex` first.
+entity. An entity whose fact points don't match its current facts (written
+before fact points existed, or mid-write) is left out with a warning, since
+its shares would be wrong. `kipp reindex` fixes it.
 
 ## Recall evaluation
 

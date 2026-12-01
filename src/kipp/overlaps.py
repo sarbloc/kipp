@@ -45,6 +45,12 @@ class FactIndex:
     owners: list[str]
     vectors: np.ndarray
 
+    def without(self, entity_ids: set[str]) -> FactIndex:
+        keep = [i for i, o in enumerate(self.owners) if o not in entity_ids]
+        return FactIndex(
+            [self.texts[i] for i in keep], [self.owners[i] for i in keep], self.vectors[keep],
+        )
+
 
 @dataclass
 class Match:
@@ -212,13 +218,15 @@ def find_overlaps(
     return sorted(out, key=lambda o: (o.kind != "overlap", -o.score if o.kind == "overlap" else -o.a_votes, o.a, o.b))
 
 
-def check_index(index: FactIndex, entities: list[Entity]) -> str | None:
-    """Why the fact index can't be trusted for this domain, or None.
+def stale_entities(index: FactIndex, entities: list[Entity]) -> set[str]:
+    """Entities whose fact points don't match their current facts, plus orphaned points' owners.
 
     Entities written before fact points existed have none until
-    ``kipp reindex``; analysing without them would under-report.
+    ``kipp reindex``, and a partly indexed entity would show inflated
+    shares, so these are left out of the analysis.
     """
-    expected = sum(current_fact_count(e) for e in entities)
-    if len(index.owners) >= expected:
-        return None
-    return f"fact index holds {len(index.owners)} of {expected} current facts"
+    indexed: dict[str, int] = defaultdict(int)
+    for owner in index.owners:
+        indexed[owner] += 1
+    current = {e.id: current_fact_count(e) for e in entities}
+    return {eid for eid in current.keys() | indexed.keys() if indexed.get(eid, 0) != current.get(eid, 0)}

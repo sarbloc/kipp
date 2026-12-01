@@ -582,7 +582,7 @@ def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, 
     """
     import json as json_mod
 
-    from kipp.overlaps import check_index, find_overlaps, load_fact_index
+    from kipp.overlaps import find_overlaps, load_fact_index, stale_entities
 
     client = get_client()
     found = []
@@ -592,16 +592,14 @@ def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, 
             click.echo(f"{d}: no fact index, run `kipp reindex --domain {d}`. Skipped.", err=True)
             continue
         entities = scroll_entities(client, domain=d)
-        problem = check_index(index, entities)
-        if problem:
-            skipped = not index.owners
+        stale = stale_entities(index, entities)
+        if stale:
             click.echo(
-                f"{d}: {problem}, run `kipp reindex --domain {d}`."
-                + (" Skipped." if skipped else " Results may be incomplete."),
+                f"{d}: {len(stale)} entities' fact points don't match their facts and were left out;"
+                f" run `kipp reindex --domain {d}`.",
                 err=True,
             )
-            if skipped:
-                continue
+            index = index.without(stale)
         found += find_overlaps(
             d, index, {e.id: e.parent for e in entities},
             threshold=threshold, min_overlap=min_overlap, min_facts=min_facts,

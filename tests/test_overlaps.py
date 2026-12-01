@@ -12,7 +12,7 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 import kipp.cli as cli_mod
 from kipp.client import collection_name, upsert_entity
 from kipp.models import Entity, Fact
-from kipp.overlaps import FactIndex, check_index, find_overlaps, load_fact_index, nearest_elsewhere
+from kipp.overlaps import FactIndex, find_overlaps, load_fact_index, nearest_elsewhere, stale_entities
 
 DIM = 16
 
@@ -158,20 +158,30 @@ def test_entity_smaller_than_min_facts_is_never_covered():
     assert find_overlaps("dev", _index(rows[:2] + rows[3:]), {}) == []
 
 
-def _entity(eid: str, n: int, superseded: int = 0) -> Entity:
+def _entity(eid: str, n: int, superseded: int = 0, parent: str | None = None) -> Entity:
     facts = [Fact(text=f"{eid} {i}", added="2026-01-01", source="t") for i in range(n)]
     facts += [
         Fact(text=f"{eid} old {i}", added="2026-01-01", source="t", superseded_at="2026-02-01")
         for i in range(superseded)
     ]
-    return Entity(id=eid, type=eid.split(":")[0], facts=facts)
+    return Entity(id=eid, type=eid.split(":")[0], facts=facts, parent=parent)
 
 
-def test_check_index_flags_facts_missing_from_the_index():
-    entities = [_entity("project:alpha", 3, superseded=2), _entity("project:alpha-app", 3)]
-    assert check_index(_index(DUPES[:6]), entities) is None
-    assert check_index(_index(DUPES[:4]), entities) == "fact index holds 4 of 6 current facts"
-    assert check_index(FactIndex([], [], np.zeros((0, 0))), entities) == "fact index holds 0 of 6 current facts"
+def test_stale_entities_are_the_ones_whose_points_dont_match():
+    entities = [
+        _entity("project:alpha", 3, superseded=2),  # superseded facts have no current point
+        _entity("project:alpha-app", 4),            # 3 points for 4 facts: partly indexed
+        _entity("tool:empty", 0),
+    ]
+    # tool:other has points but no entity: orphaned.
+    assert stale_entities(_index(DUPES), entities) == {"project:alpha-app", "tool:other"}
+    assert stale_entities(_index(DUPES[:3]), entities[:1]) == set()
+
+
+def test_without_drops_an_entitys_rows():
+    index = _index(DUPES).without({"project:alpha-app", "tool:other"})
+    assert index.owners == ["project:alpha"] * 3
+    assert index.vectors.shape == (3, DIM)
 
 
 def test_empty_index():
@@ -206,23 +216,30 @@ def test_load_skips_superseded_facts_and_missing_collections():
     np.testing.assert_allclose(np.linalg.norm(index.vectors, axis=1), 1.0, rtol=1e-5)
 
 
-def test_cli_reports_pairs_per_domain(cli_env):
-    _fill(cli_env, "dev", DUPES)
-    _fill(cli_env, "personal", [("person:x", "x", _vec(0)), ("person:y", "y", _vec(1))])
+def _store(client, embedder, domain, rows, parents=None) -> None:
+    """Fact points for ``rows`` plus an entity per owner holding that many current facts."""
+    _fill(client, domain, rows)
+    counts: dict[str, int] = {}
+    for owner, _, _ in rows:
+        counts[owner] = counts.get(owner, 0) + 1
+    for eid, n in counts.items():
+        upsert_entity(client, _entity(eid, n, parent=(parents or {}).get(eid)), embedder.embed(eid), domain=domain)
+
+
+def test_cli_reports_pairs_per_domain(cli_env, embedder):
+    _store(cli_env, embedder, "dev", DUPES)
+    _store(cli_env, embedder, "personal", [("person:x", "x", _vec(0)), ("person:y", "y", _vec(1))])
     result = CliRunner().invoke(cli_mod.main, ["overlaps"])
     assert result.exit_code == 0, result.output
     assert "Overlapping entities:" in result.output
     assert "project:alpha (2/3, 67%)  <->  project:alpha-app (2/3, 67%)" in result.output
     assert "suggest: merge" in result.output
     assert "person:" not in result.output
+    assert "reindex" not in result.output
 
 
 def test_cli_lists_parent_pairs_separately(cli_env, embedder):
-    _fill(cli_env, "dev", DUPES)
-    upsert_entity(
-        cli_env, Entity(id="project:alpha-app", type="project", parent="project:alpha", facts=[]),
-        embedder.embed("project:alpha-app"), domain="dev",
-    )
+    _store(cli_env, embedder, "dev", DUPES, parents={"project:alpha-app": "project:alpha"})
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0, result.output
     assert "Overlapping entities:" not in result.output
@@ -230,8 +247,8 @@ def test_cli_lists_parent_pairs_separately(cli_env, embedder):
     assert "review 2 fact(s) on project:alpha that may belong on project:alpha-app" in result.output
 
 
-def test_cli_json(cli_env):
-    _fill(cli_env, "dev", DUPES)
+def test_cli_json(cli_env, embedder):
+    _store(cli_env, embedder, "dev", DUPES)
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev", "--json"])
     assert result.exit_code == 0, result.output
     [pair] = json.loads(result.output)
@@ -241,8 +258,8 @@ def test_cli_json(cli_env):
     assert pair["examples"][0]["score"] >= 0.6
 
 
-def test_cli_with_nothing_to_report(cli_env):
-    _fill(cli_env, "dev", DUPES[-2:])
+def test_cli_with_nothing_to_report(cli_env, embedder):
+    _store(cli_env, embedder, "dev", DUPES[-2:])
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0
     assert result.output.strip() == "No overlapping entities found."
@@ -255,21 +272,14 @@ def test_cli_warns_about_a_missing_fact_index(cli_env):
     assert "kipp reindex --domain dev" in result.output
 
 
-def test_cli_skips_a_domain_whose_fact_index_was_never_backfilled(cli_env, embedder):
-    upsert_entity(cli_env, _entity("project:alpha", 3), embedder.embed("alpha"), domain="dev")
-    result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
-    assert result.exit_code == 0
-    assert "dev: fact index holds 0 of 3 current facts, run `kipp reindex --domain dev`. Skipped." in result.output
-
-
-def test_cli_warns_when_the_fact_index_is_partial(cli_env, embedder):
-    _fill(cli_env, "dev", DUPES)
-    upsert_entity(cli_env, _entity("project:alpha", 3), embedder.embed("alpha"), domain="dev")
-    upsert_entity(cli_env, _entity("project:alpha-app", 3), embedder.embed("app"), domain="dev")
-    upsert_entity(cli_env, _entity("tool:other", 2), embedder.embed("other"), domain="dev")
+def test_cli_leaves_out_partly_indexed_entities(cli_env, embedder):
+    # alpha-app has 20 current facts but only 3 points: its 67% would really be 10%.
+    _store(cli_env, embedder, "dev", DUPES)
+    upsert_entity(cli_env, _entity("project:alpha-app", 20), embedder.embed("app"), domain="dev")
     upsert_entity(cli_env, _entity("tool:unindexed", 2), embedder.embed("x"), domain="dev")
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0
-    assert "fact index holds 8 of 10 current facts" in result.output
-    assert "Results may be incomplete." in result.output
-    assert "suggest: merge" in result.output
+    assert "dev: 2 entities' fact points don't match their facts and were left out" in result.output
+    assert "kipp reindex --domain dev" in result.output
+    assert "alpha-app" not in result.output.split("left out")[1]
+    assert "No overlapping entities found." in result.output
