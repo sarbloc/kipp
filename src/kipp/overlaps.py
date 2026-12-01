@@ -5,9 +5,10 @@ the domain, when that neighbour is close enough. An entity whose facts mostly
 vote for one other entity is about the same thing: two ids for one subject,
 a renamed entity, or a topic entity that never got a ``parent``.
 
-- **overlap:** two unrelated entities, where at least one side's share of
-  votes for the other reaches ``min_overlap``. Both sides high: merge them.
-  One side high: fold that entity into the other, or make it a topic of it.
+- **overlap:** two unrelated entities, where at least ``min_facts`` and
+  ``min_overlap`` of one side's facts vote for the other. Both sides
+  covered: merge them. One side: fold it into the other, or make it a topic
+  of it.
 - **parent:** a parent and its topic entity. A topic's facts voting for its
   parent is expected; what's reported is parent facts voting for the topic,
   which may belong on it.
@@ -25,7 +26,9 @@ import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from kipp.client import collection_name, scroll_entities
+from kipp.client import collection_name
+from kipp.merge import current_fact_count
+from kipp.models import Entity
 
 THRESHOLD = 0.6     # cosine a fact's nearest neighbour must reach to vote
 MIN_OVERLAP = 0.5   # share of an entity's facts voting for one other entity
@@ -60,6 +63,7 @@ class Overlap:
     b_facts: int
     a_votes: int  # a's facts whose nearest neighbour is on b
     b_votes: int
+    suggestion: str
     examples: list[Match] = field(default_factory=list)
 
     @property
@@ -74,21 +78,13 @@ class Overlap:
     def score(self) -> float:
         return max(self.a_share, self.b_share)
 
-    def suggestion(self, min_overlap: float = MIN_OVERLAP) -> str:
-        if self.kind == "parent":
-            return f"review {self.a_votes} fact(s) on {self.a} that may belong on {self.b}"
-        if self.a_share >= min_overlap and self.b_share >= min_overlap:
-            return "merge"
-        src, dst = (self.a, self.b) if self.a_share >= self.b_share else (self.b, self.a)
-        return f"fold {src} into {dst}, or make it a topic of {dst}"
-
-    def to_dict(self, min_overlap: float = MIN_OVERLAP) -> dict:
+    def to_dict(self) -> dict:
         return {
             "domain": self.domain,
             "kind": self.kind,
             "a": {"id": self.a, "facts": self.a_facts, "votes": self.a_votes, "share": round(self.a_share, 3)},
             "b": {"id": self.b, "facts": self.b_facts, "votes": self.b_votes, "share": round(self.b_share, 3)},
-            "suggestion": self.suggestion(min_overlap),
+            "suggestion": self.suggestion,
             "examples": [{"fact": m.text, "nearest": m.other, "score": round(m.score, 3)} for m in self.examples],
         }
 
@@ -165,6 +161,10 @@ def find_overlaps(
         if j >= 0 and s >= threshold:
             votes[(index.owners[i], index.owners[j])].append(i)
 
+    def covered(n_votes: int, n_facts: int) -> bool:
+        """Enough of an entity's facts sit nearest the other one."""
+        return n_votes >= min_facts and n_votes / n_facts >= min_overlap
+
     def examples(rows: list[int]) -> list[Match]:
         """The strongest matches, each fact pair once (mutual neighbours match both ways)."""
         out: list[Match] = []
@@ -193,18 +193,32 @@ def find_overlaps(
             if len(misfiled) >= min_facts:
                 out.append(Overlap(
                     domain, "parent", parent, topic, counts[parent], counts[topic],
-                    len(misfiled), len(votes.get((topic, parent), [])), examples(misfiled),
+                    len(misfiled), len(votes.get((topic, parent), [])),
+                    f"review {len(misfiled)} fact(s) on {parent} that may belong on {topic}",
+                    examples(misfiled),
                 ))
             continue
-        shares = [len(v) / counts[e] for e, v in ((x, xv), (y, yv)) if len(v) >= min_facts]
-        if shares and max(shares) >= min_overlap:
-            ov = Overlap(domain, "overlap", x, y, counts[x], counts[y], len(xv), len(yv))
-            if ov.b_share > ov.a_share:
-                ov = Overlap(domain, "overlap", y, x, counts[y], counts[x], len(yv), len(xv))
-            ov.examples = examples(xv + yv if ov.a == x else yv + xv)
-            out.append(ov)
+        x_in, y_in = covered(len(xv), counts[x]), covered(len(yv), counts[y])
+        if not (x_in or y_in):
+            continue
+        # a is the side the other covers (the more covered one if both are).
+        if y_in and (not x_in or len(yv) / counts[y] > len(xv) / counts[x]):
+            x, y, xv, yv = y, x, yv, xv
+        out.append(Overlap(
+            domain, "overlap", x, y, counts[x], counts[y], len(xv), len(yv),
+            "merge" if x_in and y_in else f"fold {x} into {y}, or make it a topic of {y}",
+            examples(xv + yv),
+        ))
     return sorted(out, key=lambda o: (o.kind != "overlap", -o.score if o.kind == "overlap" else -o.a_votes, o.a, o.b))
 
 
-def entity_parents(client: QdrantClient, domain: str) -> dict[str, str | None]:
-    return {e.id: e.parent for e in scroll_entities(client, domain=domain)}
+def check_index(index: FactIndex, entities: list[Entity]) -> str | None:
+    """Why the fact index can't be trusted for this domain, or None.
+
+    Entities written before fact points existed have none until
+    ``kipp reindex``; analysing without them would under-report.
+    """
+    expected = sum(current_fact_count(e) for e in entities)
+    if len(index.owners) >= expected:
+        return None
+    return f"fact index holds {len(index.owners)} of {expected} current facts"

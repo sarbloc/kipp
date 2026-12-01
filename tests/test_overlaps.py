@@ -11,8 +11,8 @@ from qdrant_client.models import Distance, PointStruct, VectorParams
 
 import kipp.cli as cli_mod
 from kipp.client import collection_name, upsert_entity
-from kipp.models import Entity
-from kipp.overlaps import FactIndex, find_overlaps, load_fact_index, nearest_elsewhere
+from kipp.models import Entity, Fact
+from kipp.overlaps import FactIndex, check_index, find_overlaps, load_fact_index, nearest_elsewhere
 
 DIM = 16
 
@@ -79,7 +79,7 @@ def test_mutual_overlap_suggests_merge():
     [o] = find_overlaps("dev", _index(DUPES), {})
     assert (o.kind, o.a, o.b) == ("overlap", "project:alpha", "project:alpha-app")
     assert (o.a_votes, o.a_facts, o.b_votes, o.b_facts) == (2, 3, 2, 3)
-    assert o.suggestion() == "merge"
+    assert o.suggestion == "merge"
     # Mutual neighbours: each fact pair is shown once, not once per direction.
     assert len(o.examples) == 2
     assert {frozenset((m.text, m.other)) for m in o.examples} == {
@@ -101,7 +101,7 @@ def test_one_sided_overlap_suggests_folding_the_smaller_entity():
     # small's 3 facts all point at big; big's matching facts are 3 of 8.
     assert (o.a, o.a_votes, o.a_facts) == ("project:small", 3, 3)
     assert (o.b, o.b_votes, o.b_facts) == ("project:big", 3, 8)
-    assert o.suggestion() == "fold project:small into project:big, or make it a topic of project:big"
+    assert o.suggestion == "fold project:small into project:big, or make it a topic of project:big"
 
 
 def test_weak_neighbours_do_not_vote():
@@ -117,7 +117,7 @@ def test_parent_pair_reports_parent_facts_nearest_the_topic():
     parents = {"project:alpha-app": "project:alpha"}
     [o] = find_overlaps("dev", _index(DUPES), parents)
     assert (o.kind, o.a, o.b, o.a_votes) == ("parent", "project:alpha", "project:alpha-app", 2)
-    assert o.suggestion() == "review 2 fact(s) on project:alpha that may belong on project:alpha-app"
+    assert o.suggestion == "review 2 fact(s) on project:alpha that may belong on project:alpha-app"
     assert {m.text for m in o.examples} == {"alpha fact 0", "alpha fact 1"}
 
 
@@ -128,6 +128,50 @@ def test_topic_facts_nearest_the_parent_are_expected():
         ("project:p-topic", "t 1", _vec(1, 12)),
     ]
     assert find_overlaps("dev", _index(rows), {"project:p-topic": "project:p"}, min_facts=3) == []
+
+
+def test_merge_needs_min_facts_on_both_sides():
+    # a: 1 of 2 facts nearest b (half, but 1 vote < --min-facts 2). b: 2 of 3.
+    rows = [
+        ("project:a", "a 0", _vec(0)),
+        ("project:a", "a 6", _vec(6)),
+        ("project:b", "b 0", _vec(0, 9)),
+        ("project:b", "b 0 again", _vec(0, 10)),
+        ("project:b", "b 7", _vec(7)),
+    ]
+    [o] = find_overlaps("dev", _index(rows), {})
+    assert (o.a, o.a_votes, o.b, o.b_votes) == ("project:b", 2, "project:a", 1)
+    assert o.suggestion == "fold project:b into project:a, or make it a topic of project:a"
+
+
+def test_entity_smaller_than_min_facts_is_never_covered():
+    # A single fact at the threshold is weak evidence, even if it's all a has.
+    rows = [
+        ("project:a", "a 0", _vec(0)),
+        ("project:b", "b 0", _vec(0, 9)),
+        ("project:b", "b 0 again", _vec(0, 10)),
+        ("project:b", "b 7", _vec(7)),
+    ]
+    [o] = find_overlaps("dev", _index(rows), {})
+    assert (o.a, o.a_votes, o.b, o.b_votes) == ("project:b", 2, "project:a", 1)
+    assert o.suggestion.startswith("fold project:b into project:a")
+    assert find_overlaps("dev", _index(rows[:2] + rows[3:]), {}) == []
+
+
+def _entity(eid: str, n: int, superseded: int = 0) -> Entity:
+    facts = [Fact(text=f"{eid} {i}", added="2026-01-01", source="t") for i in range(n)]
+    facts += [
+        Fact(text=f"{eid} old {i}", added="2026-01-01", source="t", superseded_at="2026-02-01")
+        for i in range(superseded)
+    ]
+    return Entity(id=eid, type=eid.split(":")[0], facts=facts)
+
+
+def test_check_index_flags_facts_missing_from_the_index():
+    entities = [_entity("project:alpha", 3, superseded=2), _entity("project:alpha-app", 3)]
+    assert check_index(_index(DUPES[:6]), entities) is None
+    assert check_index(_index(DUPES[:4]), entities) == "fact index holds 4 of 6 current facts"
+    assert check_index(FactIndex([], [], np.zeros((0, 0))), entities) == "fact index holds 0 of 6 current facts"
 
 
 def test_empty_index():
@@ -209,3 +253,23 @@ def test_cli_warns_about_a_missing_fact_index(cli_env):
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0
     assert "kipp reindex --domain dev" in result.output
+
+
+def test_cli_skips_a_domain_whose_fact_index_was_never_backfilled(cli_env, embedder):
+    upsert_entity(cli_env, _entity("project:alpha", 3), embedder.embed("alpha"), domain="dev")
+    result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
+    assert result.exit_code == 0
+    assert "dev: fact index holds 0 of 3 current facts, run `kipp reindex --domain dev`. Skipped." in result.output
+
+
+def test_cli_warns_when_the_fact_index_is_partial(cli_env, embedder):
+    _fill(cli_env, "dev", DUPES)
+    upsert_entity(cli_env, _entity("project:alpha", 3), embedder.embed("alpha"), domain="dev")
+    upsert_entity(cli_env, _entity("project:alpha-app", 3), embedder.embed("app"), domain="dev")
+    upsert_entity(cli_env, _entity("tool:other", 2), embedder.embed("other"), domain="dev")
+    upsert_entity(cli_env, _entity("tool:unindexed", 2), embedder.embed("x"), domain="dev")
+    result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
+    assert result.exit_code == 0
+    assert "fact index holds 8 of 10 current facts" in result.output
+    assert "Results may be incomplete." in result.output
+    assert "suggest: merge" in result.output

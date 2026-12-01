@@ -582,17 +582,28 @@ def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, 
     """
     import json as json_mod
 
-    from kipp.overlaps import entity_parents, find_overlaps, load_fact_index
+    from kipp.overlaps import check_index, find_overlaps, load_fact_index
 
     client = get_client()
     found = []
     for d in _resolve_domains(domain):
         index = load_fact_index(client, d)
         if index is None:
-            click.echo(f"{d}: no fact index, run `kipp reindex --domain {d}`.", err=True)
+            click.echo(f"{d}: no fact index, run `kipp reindex --domain {d}`. Skipped.", err=True)
             continue
+        entities = scroll_entities(client, domain=d)
+        problem = check_index(index, entities)
+        if problem:
+            skipped = not index.owners
+            click.echo(
+                f"{d}: {problem}, run `kipp reindex --domain {d}`."
+                + (" Skipped." if skipped else " Results may be incomplete."),
+                err=True,
+            )
+            if skipped:
+                continue
         found += find_overlaps(
-            d, index, entity_parents(client, d),
+            d, index, {e.id: e.parent for e in entities},
             threshold=threshold, min_overlap=min_overlap, min_facts=min_facts,
         )
     pairs = sorted((o for o in found if o.kind == "overlap"), key=lambda o: -o.score)[:limit]
@@ -600,7 +611,7 @@ def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, 
 
     if as_json:
         click.echo(json_mod.dumps(
-            [o.to_dict(min_overlap) for o in pairs + parents], indent=2, ensure_ascii=False,
+            [o.to_dict() for o in pairs + parents], indent=2, ensure_ascii=False,
         ))
         return
     if not pairs and not parents:
@@ -615,7 +626,7 @@ def overlaps(domain: str, min_overlap: float, threshold: float, min_facts: int, 
                 f"\n  {o.domain:<9} {o.a} ({o.a_votes}/{o.a_facts}, {o.a_share:.0%})"
                 f"  <->  {o.b} ({o.b_votes}/{o.b_facts}, {o.b_share:.0%})"
             )
-            click.echo(f"  {'':<9} suggest: {o.suggestion(min_overlap)}")
+            click.echo(f"  {'':<9} suggest: {o.suggestion}")
             for m in o.examples:
                 click.echo(f"  {'':<9} {m.score:.2f}  {_clip(m.text)}")
                 click.echo(f"  {'':<9}       ~ {_clip(m.other)}")
