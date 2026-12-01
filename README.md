@@ -126,6 +126,7 @@ kipp init
   Past 30 current facts, writes return an `oversized` note suggesting a split
   into topic entities (`kipp oversized` lists them; `kipp split-plan` and
   `kipp split-apply` do the split, and children point at their `parent`).
+  `kipp overlaps` lists entities whose facts cover the same ground.
   `kipp compact` can trim to the top 20 by frequency × recency × permanence,
   but it deletes facts and nothing runs it.
 
