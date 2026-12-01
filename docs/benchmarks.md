@@ -30,6 +30,9 @@ Raw results: [`bench/longmemeval/results/`](../bench/longmemeval/results/). Issu
   - **round:** `User: …\n\nAssistant: …`, exactly what `kipp-capture` stores
     for a turn;
   - **user:** the user message alone.
+
+  A third mode, **both**, scores each round by the better of its round and
+  user cosines (issue #83).
 - **Scoring:** a session's score is its best round's score.
   - `session@k`: an answer session is in the top k sessions, out of about 50.
   - `all@k`: every answer session is in the top k.
@@ -51,8 +54,10 @@ Raw results: [`bench/longmemeval/results/`](../bench/longmemeval/results/). Issu
 |---|---|---|---|---|---|
 | MiniLM / round | 0.874 | 0.977 | 0.951 | 0.817 | 0.900 |
 | MiniLM / user | 0.847 | 0.966 | 0.932 | 0.832 | 0.900 |
+| MiniLM / both | 0.862 | 0.974 | 0.945 | 0.832 | 0.911 |
 | bge-small / round | 0.857 | 0.970 | 0.945 | 0.834 | 0.919 |
 | bge-small / user | 0.885 | 0.979 | 0.964 | 0.885 | 0.932 |
+| bge-small / both | 0.887 | 0.985 | 0.968 | 0.887 | 0.945 |
 | bge-base / user | 0.904 | 0.979 | 0.979 | 0.904 | 0.943 |
 
 `round@5` by question type, which shows where the misses are:
@@ -97,9 +102,18 @@ Embedding time for the about 90,000 unique texts, on that CPU:
   - **Answer stated by the user:** user text wins (0.92 against 0.83 on
     single-session-user), because the long assistant reply dilutes the
     vector and is mostly truncated anyway.
-  - **Implication:** a round embedded both ways, or the user message kept
-    separate from the reply, would likely beat either. That's a cheaper
-    lever than a bigger model.
+  - **Combining them barely helps** (issue #83). Scoring each round by the
+    better of its two cosines fixes single-session-assistant for MiniLM
+    (0.98), but loses ground on temporal and multi-session questions.
+    - **MiniLM:** `round@5` stays at 0.832 and `round@10` rises from 0.900
+      to 0.911.
+    - **bge-small:** gains a point or two on every metric.
+    - **Other fusions don't help either.** Reciprocal rank fusion and
+      z-scored max, tried in a one-off probe, landed within a point of plain
+      max.
+    - **Verdict:** a second embedding per captured turn doubles the embed
+      cost for about one point. A better model does more: bge-small on user
+      text alone beats MiniLM fused, at `round@5` 0.885 against 0.832.
 - **Truncation hurts less than expected.** bge-small reads twice as much of
   each round as MiniLM, but scores no better on round text. Evidence tends
   to sit near the start of a round.

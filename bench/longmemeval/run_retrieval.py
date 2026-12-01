@@ -11,6 +11,9 @@ follows it. Two texts per round:
 - ``round``: ``"User: ...\\n\\nAssistant: ..."``, the text ``kipp-capture``
   writes for a turn (``capture.Turn.text``).
 - ``user``: the user message alone.
+- ``both``: a round scores the better of its ``round`` and ``user``
+  cosines (``round`` alone when there's no user message). It reuses those
+  two units' embeddings.
 
 A session's score is its best round's score. Metrics, over the 470
 non-abstention questions:
@@ -52,7 +55,8 @@ CACHE = Path.home() / ".cache" / "kipp-bench"
 DATASET = CACHE / "longmemeval_s_cleaned.json"
 RESULTS = Path(__file__).parent / "results"
 KS = (1, 5, 10)
-UNITS = ("round", "user")
+UNITS = ("round", "user", "both")
+TEXTS = ("round", "user")
 SAVE_EVERY = 8192
 
 # Prefixes are each model's documented query instruction. No model here
@@ -215,9 +219,13 @@ def embed_all(model, cache: EmbeddingCache, texts: list[str], prefix: str, batch
         log.info("embedded %d/%d (%.0f/s)", done, len(todo), rate)
 
 
-def score_question(q: Question, rounds_m: np.ndarray, query_v: np.ndarray) -> dict[str, float | None]:
-    """Recall metrics for one question, given its rounds' vectors in order."""
-    scores = rounds_m @ query_v
+def combine_scores(round_s: np.ndarray, user_s: np.ndarray, has_user: np.ndarray) -> np.ndarray:
+    """Each round's better score; a round with no user message has no user score."""
+    return np.where(has_user, np.maximum(round_s, user_s), round_s)
+
+
+def score_question(q: Question, scores: np.ndarray) -> dict[str, float | None]:
+    """Recall metrics for one question, given its rounds' scores in order."""
     order = np.argsort(-scores, kind="stable")
 
     best: dict[str, float] = {}
@@ -271,17 +279,27 @@ def run(args: argparse.Namespace) -> dict:
     scored = [q for q in questions if not q.abstention]
     log.info("%d questions, %d scored (abstention left out)", len(questions), len(scored))
 
-    texts = [r.text(args.unit) for q in scored for r in q.rounds]
+    units = TEXTS if args.unit == "both" else (args.unit,)
     model = load_model(spec)
-    cache = EmbeddingCache(CACHE / "emb" / f"{args.model}-{args.unit}")
-    embed_all(model, cache, texts, spec["doc_prefix"], args.batch_size)
+    caches = {}
+    for unit in units:
+        caches[unit] = EmbeddingCache(CACHE / "emb" / f"{args.model}-{unit}")
+        unit_texts = [r.text(unit) for q in scored for r in q.rounds]
+        embed_all(model, caches[unit], unit_texts, spec["doc_prefix"], args.batch_size)
     queries = encode(model, [q.question for q in scored], spec["query_prefix"], args.batch_size)
 
     per_question = []
     for q, qv in zip(scored, queries, strict=True):
-        m = cache.matrix([r.text(args.unit) for r in q.rounds])
-        per_question.append((q.qtype, score_question(q, m, qv)))
+        scores = {u: caches[u].matrix([r.text(u) for r in q.rounds]) @ qv for u in units}
+        if args.unit == "both":
+            has_user = np.array([bool(r.user) for r in q.rounds])
+            combined = combine_scores(scores["round"], scores["user"], has_user)
+        else:
+            combined = scores[args.unit]
+        per_question.append((q.qtype, score_question(q, combined)))
 
+    # Truncation is reported for the longest text the run embeds.
+    texts = [r.text(units[0]) for q in scored for r in q.rounds]
     unique = sorted(set(texts))
     return {
         "model": spec["name"],

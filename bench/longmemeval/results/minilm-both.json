@@ -1,0 +1,95 @@
+{
+  "model": "sentence-transformers/all-MiniLM-L6-v2",
+  "unit": "both",
+  "max_seq_length": 256,
+  "questions": 470,
+  "rounds": 116728,
+  "unique_texts": 91580,
+  "truncated_share": 0.7425,
+  "metrics": {
+    "all": {
+      "n": 470.0,
+      "session_any@1": 0.8617021276595744,
+      "session_all@1": 0.2978723404255319,
+      "round_any@1": 0.46595744680851064,
+      "session_any@5": 0.9744680851063829,
+      "session_all@5": 0.8638297872340426,
+      "round_any@5": 0.8319148936170213,
+      "session_any@10": 0.9936170212765958,
+      "session_all@10": 0.9446808510638298,
+      "round_any@10": 0.9106382978723404
+    },
+    "knowledge-update": {
+      "n": 72.0,
+      "session_any@1": 0.9583333333333334,
+      "session_all@1": 0.0,
+      "round_any@1": 0.4166666666666667,
+      "session_any@5": 0.9861111111111112,
+      "session_all@5": 0.9722222222222222,
+      "round_any@5": 0.9444444444444444,
+      "session_any@10": 1.0,
+      "session_all@10": 1.0,
+      "round_any@10": 0.9861111111111112
+    },
+    "multi-session": {
+      "n": 121.0,
+      "session_any@1": 0.8842975206611571,
+      "session_all@1": 0.0,
+      "round_any@1": 0.39669421487603307,
+      "session_any@5": 0.9834710743801653,
+      "session_all@5": 0.7768595041322314,
+      "round_any@5": 0.8264462809917356,
+      "session_any@10": 1.0,
+      "session_all@10": 0.9090909090909091,
+      "round_any@10": 0.9256198347107438
+    },
+    "single-session-assistant": {
+      "n": 56.0,
+      "session_any@1": 0.9642857142857143,
+      "session_all@1": 0.9642857142857143,
+      "round_any@1": 0.6428571428571429,
+      "session_any@5": 1.0,
+      "session_all@5": 1.0,
+      "round_any@5": 0.9821428571428571,
+      "session_any@10": 1.0,
+      "session_all@10": 1.0,
+      "round_any@10": 1.0
+    },
+    "single-session-preference": {
+      "n": 30.0,
+      "session_any@1": 0.6666666666666666,
+      "session_all@1": 0.6666666666666666,
+      "round_any@1": 0.43333333333333335,
+      "session_any@5": 0.9666666666666667,
+      "session_all@5": 0.9666666666666667,
+      "round_any@5": 0.7,
+      "session_any@10": 0.9666666666666667,
+      "session_all@10": 0.9666666666666667,
+      "round_any@10": 0.8333333333333334
+    },
+    "single-session-user": {
+      "n": 64.0,
+      "session_any@1": 0.84375,
+      "session_all@1": 0.84375,
+      "round_any@1": 0.59375,
+      "session_any@5": 0.953125,
+      "session_all@5": 0.953125,
+      "round_any@5": 0.90625,
+      "session_any@10": 0.984375,
+      "session_all@10": 0.984375,
+      "round_any@10": 0.953125
+    },
+    "temporal-reasoning": {
+      "n": 127.0,
+      "session_any@1": 0.7952755905511811,
+      "session_all@1": 0.09448818897637795,
+      "round_any@1": 0.4251968503937008,
+      "session_any@5": 0.9606299212598425,
+      "session_all@5": 0.7559055118110236,
+      "round_any@5": 0.7007874015748031,
+      "session_any@10": 0.9921259842519685,
+      "session_all@10": 0.8976377952755905,
+      "round_any@10": 0.8110236220472441
+    }
+  }
+}

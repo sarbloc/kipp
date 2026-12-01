@@ -59,7 +59,7 @@ def test_session_score_is_best_round_and_recall_counts():
     query = np.array([1.0, 0.0])
     # Session a holds the two best rounds; b is next, c last.
     m = np.array([[1.0, 0.0], [0.9, 0.1], [0.5, 0.5], [0.0, 1.0]])
-    out = rr.score_question(q, m, query)
+    out = rr.score_question(q, m @ query)
     assert out["session_any@1"] == 0.0
     assert out["session_any@5"] == 1.0
     # Top 1 session is a; b and c need k >= 3.
@@ -72,9 +72,16 @@ def test_session_score_is_best_round_and_recall_counts():
 
 def test_unlabelled_question_has_no_round_metric():
     q = _question([rr.Round("a", "", "", False)], ["a"])
-    out = rr.score_question(q, np.array([[1.0]]), np.array([1.0]))
+    out = rr.score_question(q, np.array([1.0]))
     assert out["round_any@10"] is None
     assert out["session_any@1"] == 1.0
+
+
+def test_combine_takes_better_score_only_where_user_text_exists():
+    round_s = np.array([0.2, 0.9, 0.3])
+    user_s = np.array([0.8, 0.1, 0.99])
+    has_user = np.array([True, True, False])
+    np.testing.assert_array_equal(rr.combine_scores(round_s, user_s, has_user), [0.8, 0.9, 0.3])
 
 
 def test_aggregate_means_by_type_and_skips_none():
