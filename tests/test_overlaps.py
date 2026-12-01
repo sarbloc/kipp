@@ -158,23 +158,29 @@ def test_entity_smaller_than_min_facts_is_never_covered():
     assert find_overlaps("dev", _index(rows[:2] + rows[3:]), {}) == []
 
 
-def _entity(eid: str, n: int, superseded: int = 0, parent: str | None = None) -> Entity:
-    facts = [Fact(text=f"{eid} {i}", added="2026-01-01", source="t") for i in range(n)]
-    facts += [
-        Fact(text=f"{eid} old {i}", added="2026-01-01", source="t", superseded_at="2026-02-01")
-        for i in range(superseded)
-    ]
+def _entity(eid: str, texts, superseded=(), parent: str | None = None) -> Entity:
+    facts = [Fact(text=t, added="2026-01-01", source="t") for t in texts]
+    facts += [Fact(text=t, added="2026-01-01", source="t", superseded_at="2026-02-01") for t in superseded]
     return Entity(id=eid, type=eid.split(":")[0], facts=facts, parent=parent)
+
+
+def _texts(rows, eid):
+    return [t for o, t, _ in rows if o == eid]
 
 
 def test_stale_entities_are_the_ones_whose_points_dont_match():
     entities = [
-        _entity("project:alpha", 3, superseded=2),  # superseded facts have no current point
-        _entity("project:alpha-app", 4),            # 3 points for 4 facts: partly indexed
-        _entity("tool:empty", 0),
+        # superseded facts have no current point
+        _entity("project:alpha", _texts(DUPES, "project:alpha"), superseded=["old"]),
+        # partly indexed: a fourth fact has no point
+        _entity("project:alpha-app", _texts(DUPES, "project:alpha-app") + ["app fact 6"]),
+        _entity("tool:empty", []),
+        # same count, but one point still holds replaced text
+        _entity("tool:changed", ["new text"]),
     ]
+    rows = DUPES + [("tool:changed", "old text", _vec(8))]
     # tool:other has points but no entity: orphaned.
-    assert stale_entities(_index(DUPES), entities) == {"project:alpha-app", "tool:other"}
+    assert stale_entities(_index(rows), entities) == {"project:alpha-app", "tool:other", "tool:changed"}
     assert stale_entities(_index(DUPES[:3]), entities[:1]) == set()
 
 
@@ -217,13 +223,11 @@ def test_load_skips_superseded_facts_and_missing_collections():
 
 
 def _store(client, embedder, domain, rows, parents=None) -> None:
-    """Fact points for ``rows`` plus an entity per owner holding that many current facts."""
+    """Fact points for ``rows`` plus an entity per owner holding those facts."""
     _fill(client, domain, rows)
-    counts: dict[str, int] = {}
-    for owner, _, _ in rows:
-        counts[owner] = counts.get(owner, 0) + 1
-    for eid, n in counts.items():
-        upsert_entity(client, _entity(eid, n, parent=(parents or {}).get(eid)), embedder.embed(eid), domain=domain)
+    for eid in dict.fromkeys(o for o, _, _ in rows):
+        entity = _entity(eid, _texts(rows, eid), parent=(parents or {}).get(eid))
+        upsert_entity(client, entity, embedder.embed(eid), domain=domain)
 
 
 def test_cli_reports_pairs_per_domain(cli_env, embedder):
@@ -275,8 +279,12 @@ def test_cli_warns_about_a_missing_fact_index(cli_env):
 def test_cli_leaves_out_partly_indexed_entities(cli_env, embedder):
     # alpha-app has 20 current facts but only 3 points: its 67% would really be 10%.
     _store(cli_env, embedder, "dev", DUPES)
-    upsert_entity(cli_env, _entity("project:alpha-app", 20), embedder.embed("app"), domain="dev")
-    upsert_entity(cli_env, _entity("tool:unindexed", 2), embedder.embed("x"), domain="dev")
+    more = [f"app fact {i}" for i in range(10, 27)]
+    upsert_entity(
+        cli_env, _entity("project:alpha-app", _texts(DUPES, "project:alpha-app") + more),
+        embedder.embed("app"), domain="dev",
+    )
+    upsert_entity(cli_env, _entity("tool:unindexed", ["u 0", "u 1"]), embedder.embed("x"), domain="dev")
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0
     assert "dev: 2 entities' fact points don't match their facts and were left out" in result.output

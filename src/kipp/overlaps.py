@@ -19,7 +19,7 @@ model is loaded. Domains whose fact index is missing need ``kipp reindex``.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -27,7 +27,6 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from kipp.client import collection_name
-from kipp.merge import current_fact_count
 from kipp.models import Entity
 
 THRESHOLD = 0.6     # cosine a fact's nearest neighbour must reach to vote
@@ -222,11 +221,16 @@ def stale_entities(index: FactIndex, entities: list[Entity]) -> set[str]:
     """Entities whose fact points don't match their current facts, plus orphaned points' owners.
 
     Entities written before fact points existed have none until
-    ``kipp reindex``, and a partly indexed entity would show inflated
-    shares, so these are left out of the analysis.
+    ``kipp reindex``, a partly indexed entity would show inflated shares,
+    and an interrupted sync can leave old fact texts indexed, so these are
+    left out of the analysis. Compared as multisets of current fact texts.
     """
-    indexed: dict[str, int] = defaultdict(int)
-    for owner in index.owners:
-        indexed[owner] += 1
-    current = {e.id: current_fact_count(e) for e in entities}
-    return {eid for eid in current.keys() | indexed.keys() if indexed.get(eid, 0) != current.get(eid, 0)}
+    indexed: dict[str, Counter[str]] = defaultdict(Counter)
+    for owner, text in zip(index.owners, index.texts):
+        indexed[owner][text] += 1
+    current = {e.id: Counter(f.text for f in e.facts if f.is_current) for e in entities}
+    empty: Counter[str] = Counter()
+    return {
+        eid for eid in current.keys() | indexed.keys()
+        if indexed.get(eid, empty) != current.get(eid, empty)
+    }
