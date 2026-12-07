@@ -40,6 +40,7 @@ from kipp.extract import (
     extract_events_with_index,
 )
 from kipp.facts import update_entity_outcome
+from kipp.locks import host_lock
 from kipp.merge import merge
 from kipp.models import Entity, Fact
 
@@ -99,7 +100,28 @@ def run_extraction(
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    # One extraction per domain at a time, across processes and threads: two
+    # runs fetching the same pending event would both apply it, since it's
+    # only marked extracted once all its writes land.
+    with host_lock(f"extract-{domain}"):
+        return _run_extraction(
+            client, embedder, domain=domain, since=since, batch_size=batch_size,
+            threshold=threshold, now=now, progress=progress, match_untagged=match_untagged,
+        )
 
+
+def _run_extraction(
+    client,
+    embedder,
+    *,
+    domain: str,
+    since: Optional[datetime],
+    batch_size: int,
+    threshold: float,
+    now: Optional[datetime],
+    progress: Optional[ProgressFn],
+    match_untagged: bool,
+) -> dict[str, Any]:
     events = get_unextracted_events(client, since=since, domain=domain)
     if not events:
         return _empty_summary()

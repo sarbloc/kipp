@@ -1,7 +1,9 @@
 # Connecting an MCP client
 
 `kipp mcp` is a stdio MCP server. Any client that can launch a local command
-and talk MCP over stdin/stdout can use it. Finish the
+and talk MCP over stdin/stdout can use it. For a client that can't (an agent
+on another machine, a cloud agent), `kipp mcp --http` serves the same tools
+over HTTP: see [Over HTTP](#over-http). Finish the
 [quick start](../README.md#quick-start) first, so Qdrant is running and
 `kipp search` works from your shell.
 
@@ -123,6 +125,70 @@ Any stdio MCP client can launch it:
 - **command:** `kipp` (absolute path recommended)
 - **args:** `["mcp"]`
 - **env:** optional `QDRANT_URL`, `QDRANT_API_KEY`, `KIPP_CONFIG`
+
+## Over HTTP
+
+`kipp mcp --http` serves the same tools over streamable HTTP, at
+`http://127.0.0.1:8765/mcp` by default. Use it when the client can't launch
+`kipp` itself: an agent on another machine, a cloud agent, or several clients
+sharing one server (the embedding model then loads once, not per client).
+
+**Every request needs a bearer token.** Generate one and start the server:
+
+```bash
+export KIPP_MCP_TOKEN=$(openssl rand -hex 32)   # at least 32 characters
+kipp mcp --http                                 # or --port 9000
+```
+
+The server refuses to start without `KIPP_MCP_TOKEN`. Requests without the
+token, or with the wrong one, get `401`. Treat the token like a password: it
+reads and writes all of memory. Only on a loopback address may you skip it
+with `--no-auth`.
+
+**It only listens on 127.0.0.1 unless you say otherwise.** To reach it from
+another machine, either bind to an address it can reach and name the hosts
+clients will use:
+
+```bash
+kipp mcp --http --host 0.0.0.0 --allowed-host kipp.lan
+```
+
+or, better, keep it on loopback and put a reverse proxy with TLS in front,
+passing the proxy's public name:
+
+```bash
+kipp mcp --http --allowed-host kipp.example.com
+```
+
+The server checks the `Host` header of every request (DNS rebinding
+protection), so a name not listed with `--allowed-host` gets `421`. Plain
+HTTP sends the token in the clear: use TLS for anything beyond a network you
+trust.
+
+**Connecting.** Claude Code:
+
+```bash
+claude mcp add --scope user --transport http kipp http://127.0.0.1:8765/mcp \
+  --header "Authorization: Bearer $KIPP_MCP_TOKEN"
+```
+
+Codex CLI reads the token from an environment variable, so it isn't written
+to its config:
+
+```bash
+codex mcp add kipp --url http://127.0.0.1:8765/mcp --bearer-token-env-var KIPP_MCP_TOKEN
+```
+
+Any other client: URL `http://<host>:<port>/mcp`, header
+`Authorization: Bearer <token>`.
+
+**Not yet: claude.ai and ChatGPT connectors.** They need OAuth, which isn't
+supported yet ([#94](https://github.com/sarbloc/kipp/issues/94)).
+
+**Running it as a service.** Keep the token out of the unit file and the
+command line: put `KIPP_MCP_TOKEN=...` in a file only you can read and load
+it with `EnvironmentFile=`. The server holds no sessions, so a restart doesn't
+strand clients.
 
 ## Checking it works
 

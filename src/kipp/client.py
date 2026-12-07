@@ -111,10 +111,16 @@ def ensure_collections(client: QdrantClient) -> list[str]:
 
 
 def _create_record_collection(client: QdrantClient, name: str) -> None:
-    client.create_collection(
-        collection_name=name,
-        vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
-    )
+    try:
+        client.create_collection(
+            collection_name=name,
+            vectors_config=VectorParams(size=VECTOR_SIZE, distance=Distance.COSINE),
+        )
+    except Exception:
+        # Another process or thread created it first (both saw it missing): fine.
+        if not client.collection_exists(name):
+            raise
+    # Index creation is idempotent, so a racing creator repeating it is harmless.
     client.create_payload_index(
         collection_name=name,
         field_name="search_text",

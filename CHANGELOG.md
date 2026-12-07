@@ -7,6 +7,19 @@ All notable changes to KIPP are recorded here. The format follows
 ## [Unreleased]
 
 ### Added
+- `kipp mcp --http` serves the MCP tools over streamable HTTP, for agents
+  that can't launch `kipp` themselves (another machine, a cloud agent).
+  - Every request needs `Authorization: Bearer $KIPP_MCP_TOKEN`; the server
+    won't start without the token. `--no-auth` is allowed on loopback only.
+  - It binds 127.0.0.1:8765 by default. `--host`/`--port` change that;
+    `--allowed-host` names the hosts clients use (checked against the `Host`
+    header), and a wildcard bind requires it.
+  - Tool calls run in worker threads, so one slow call doesn't stall other
+    clients. stdio is unchanged.
+  - Extraction now runs one at a time per domain, across processes and
+    threads, so two clients can't apply the same event twice. Two first
+    writes into an empty database no longer race on creating collections.
+  - OAuth for claude.ai and ChatGPT connectors is not supported yet (#94).
 - `kipp restore <stamp>` puts collections back from a `kipp backup`.
   - It's a dry run by default: it checks every snapshot against the
     backup's manifest (size and sha256) and shows the plan.
@@ -28,6 +41,8 @@ All notable changes to KIPP are recorded here. The format follows
   A write also no longer re-creates an entity deleted since it was read.
   Requires Qdrant server 1.17+ and `qdrant-client>=1.20`. Existing entities
   need no migration.
+- The `mcp` dependency floor is now 1.22: older releases fail to import with
+  current pydantic.
 - The test suite runs from the sdist (#89): it now ships `tests/conftest.py`,
   the test fixtures and `contrib/eval.example.jsonl`, and the LongMemEval
   harness tests skip when `bench/` is absent.

@@ -20,7 +20,8 @@ ever-growing log. Local, deterministic, no LLM in the loop.
   model. Merge, dedup, compaction and expiry are plain maths: no API calls, no
   LLM, same input gives the same result.
 - **Works with any MCP client.** Claude Code, Claude Desktop, Cursor, Codex
-  CLI, or anything else that speaks MCP over stdio.
+  CLI, or anything else that speaks MCP over stdio, or over HTTP with a
+  bearer token for remote agents.
 
 ## How it works
 

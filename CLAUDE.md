@@ -68,13 +68,15 @@ Entity writes are conditional (compare-and-set): each entity point carries a `re
 | `evaluate.py` | `kipp eval`: recall scoring against a JSONL known-answer case file |
 | `split.py` | Split oversized entities: `plan_split` (Ward clustering), `move_facts` (target first, never loses a fact), `apply_plan` |
 | `overlaps.py` | `kipp overlaps`: entity pairs whose current facts' nearest neighbours (stored fact vectors, no model) mostly sit on the other; parent/topic pairs reported separately |
-| `mcp_server.py` | MCP stdio server (`kipp mcp`) exposing operations as tools |
+| `mcp_server.py` | MCP server (`kipp mcp`): tools registered with `_tool`, `build_server` makes the stdio or (threaded) HTTP server |
+| `locks.py` | `host_lock(name)`: host-wide flock under `~/.cache/kipp/` (moves per domain, extraction per domain) |
+| `mcp_http.py` | `kipp mcp --http`: streamable HTTP, stateless JSON, bearer token from `KIPP_MCP_TOKEN` (`BearerAuth`), Host checks (`--allowed-host`) |
 | `capture.py` | `kipp-capture`: transcript → per-turn spool records (hook path, standard library only, never imports Qdrant or the model; `KIPP_CAPTURE=off` disables the hook). Setup: `docs/capture.md` |
 | `flush.py` | `kipp capture flush`: spool → events (`source="capture"`), one event per text of a turn (`uuid5(turn id, sha256(text))`), older unconsolidated versions retired |
 
 ### MCP entrypoint
 
-`kipp mcp` runs an MCP stdio server using the official Python SDK (`mcp` package). Tools mirror the CLI verbs and add a `domain` parameter for routing:
+`kipp mcp` runs an MCP stdio server using the official Python SDK (`mcp` package). `kipp mcp --http` serves the same tools over streamable HTTP (bearer token, see `docs/mcp-clients.md`). Tools mirror the CLI verbs and add a `domain` parameter for routing:
 
 | Tool | Maps to |
 |------|---------|

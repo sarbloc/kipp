@@ -15,14 +15,12 @@ to one entity.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import re
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime
-from pathlib import Path
 from typing import Protocol, Sequence
 
 import numpy as np
@@ -30,6 +28,7 @@ from qdrant_client import QdrantClient
 
 from kipp.client import WriteConflict, get_entity, list_children
 from kipp.facts import sync_until_stable, write_entity
+from kipp.locks import host_lock
 from kipp.merge import longer_lifetime
 from kipp.models import Entity, Fact
 
@@ -186,17 +185,8 @@ def move_lock(domain: str):
     (``memory_store``) don't take this lock: like every KIPP write, a store
     racing a move is last-writer-wins on that entity.
     """
-    # One fixed place, so a CLI and an MCP server started with different
-    # environments still share it.
-    base = Path.home() / ".cache" / "kipp"
-    base.mkdir(parents=True, exist_ok=True)
-    path = base / f"move-{domain}.lock"
-    with open(path, "a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    with host_lock(f"move-{domain}"):
+        yield
 
 
 def move_facts(
