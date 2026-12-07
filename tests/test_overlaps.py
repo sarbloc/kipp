@@ -10,7 +10,7 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
 
 import kipp.cli as cli_mod
-from kipp.client import collection_name, upsert_entity
+from kipp.client import collection_name, get_entity, upsert_entity
 from kipp.models import Entity, Fact
 from kipp.overlaps import FactIndex, find_overlaps, load_fact_index, nearest_elsewhere, stale_entities
 
@@ -280,10 +280,9 @@ def test_cli_leaves_out_partly_indexed_entities(cli_env, embedder):
     # alpha-app has 20 current facts but only 3 points: its 67% would really be 10%.
     _store(cli_env, embedder, "dev", DUPES)
     more = [f"app fact {i}" for i in range(10, 27)]
-    upsert_entity(
-        cli_env, _entity("project:alpha-app", _texts(DUPES, "project:alpha-app") + more),
-        embedder.embed("app"), domain="dev",
-    )
+    grown = _entity("project:alpha-app", _texts(DUPES, "project:alpha-app") + more)
+    grown.rev = get_entity(cli_env, "project:alpha-app", domain="dev").rev
+    upsert_entity(cli_env, grown, embedder.embed("app"), domain="dev")
     upsert_entity(cli_env, _entity("tool:unindexed", ["u 0", "u 1"]), embedder.embed("x"), domain="dev")
     result = CliRunner().invoke(cli_mod.main, ["overlaps", "--domain", "dev"])
     assert result.exit_code == 0

@@ -59,6 +59,11 @@ class Entity:
     # Topic entities split out of a bigger one point back at it (#52), e.g.
     # person:alice-health -> person:alice. Same domain; None for top-level.
     parent: Optional[str] = None
+    # Storage revision, set by every read and successful write. A write lands
+    # only if the stored revision still equals this one, so a writer working
+    # from a stale copy can't overwrite a newer write. None: not read from the
+    # store (a new entity); "": stored before revisions existed.
+    rev: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 @dataclass

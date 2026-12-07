@@ -2,6 +2,7 @@
 
 import uuid
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from kipp.backup import DEFAULT_KEEP, backup_all
 from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
     DOMAINS,
+    WriteConflict,
     collection_name,
     collection_stats,
     count_events,
@@ -27,7 +29,7 @@ from kipp.client import (
 )
 from kipp.extract import MATCH_THRESHOLD
 from kipp.maintenance import compact_domain, expire_events, expire_facts, reindex_domain
-from kipp.facts import write_entity
+from kipp.facts import update_entity
 from kipp.merge import (
     SPLIT_THRESHOLD,
     current_fact_count,
@@ -146,26 +148,31 @@ def store(
         except ValueError as exc:
             raise click.ClickException(str(exc))
 
-    existing = get_entity(client, full_id, domain=domain)
-    if existing is None:
-        existing = Entity(id=full_id, type=entity_type)
-    if parent is not None:
-        existing.parent = parent
-
     superseded = None
-    if supersedes:
-        # Close the old fact exactly when the replacement starts (its valid_from,
-        # falling back to today): a backdated replacement must end the old fact at
-        # the same date, or an as-of query in the gap sees both as valid (#21).
-        marked = mark_superseded(
-            existing, supersedes, by=content, on_date=valid_from or today,
+
+    def change(existing: Entity) -> Entity:
+        nonlocal superseded
+        if parent is not None:
+            existing.parent = parent
+        superseded = None
+        if supersedes:
+            # Close the old fact exactly when the replacement starts (its valid_from,
+            # falling back to today): a backdated replacement must end the old fact at
+            # the same date, or an as-of query in the gap sees both as valid (#21).
+            marked = mark_superseded(
+                existing, supersedes, by=content, on_date=valid_from or today,
+            )
+            superseded = marked.text if marked is not None else None
+        new_fact = Fact(text=content, added=today, source="cli:store", valid_from=valid_from)
+        return merge(existing, [new_fact], embedder, now=now)
+
+    try:
+        merged = update_entity(
+            client, embedder, full_id, change, domain=domain,
+            create=lambda: Entity(id=full_id, type=entity_type),
         )
-        superseded = marked.text if marked is not None else None
-
-    new_fact = Fact(text=content, added=today, source="cli:store", valid_from=valid_from)
-    merged = merge(existing, [new_fact], embedder, now=now)
-
-    write_entity(client, merged, embedder, domain=domain)
+    except WriteConflict as exc:
+        raise click.ClickException(str(exc))
 
     click.echo(f"Stored: {full_id} ({current_fact_count(merged)} current facts)")
     if supersedes:
@@ -814,14 +821,19 @@ def import_cmd(file: str, domain: str):
     wanted = set(_resolve_domains(domain))
     selected = [(d, e) for d, e in records if d in wanted]
     for d, entity in selected:
-        existing = get_entity(client, entity.id, domain=d)
-        if existing is None:
-            existing = Entity(id=entity.id, type=entity.type)
-        if existing.parent is None:
-            existing.parent = entity.parent
+        def change(existing: Entity, entity: Entity = entity) -> Entity:
+            if existing.parent is None:
+                existing.parent = entity.parent
+            # Copies: merge mutates incoming facts, and a retry merges them again.
+            return merge(existing, [replace(f) for f in entity.facts], embedder, now=now)
 
-        merged = merge(existing, entity.facts, embedder, now=now)
-        write_entity(client, merged, embedder, domain=d)
+        try:
+            update_entity(
+                client, embedder, entity.id, change, domain=d,
+                create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
+            )
+        except WriteConflict as exc:
+            raise click.ClickException(f"{exc} (import stopped; re-run it to finish)")
 
     counts = Counter(d for d, _ in selected)
     summary = ", ".join(f"{d}: {counts[d]}" for d in DOMAINS if counts[d])
@@ -866,7 +878,13 @@ def repair(domain: str, apply_changes: bool):
         for eid, n in plan.untagged_extracted.most_common(10):
             click.echo(f"  untagged {n:>4}  {eid}")
         if apply_changes and plan.moves:
-            rewritten = apply_repair(client, embedder, d, entities, plan, now)
+            try:
+                rewritten = apply_repair(client, embedder, d, entities, plan, now)
+            except WriteConflict as exc:
+                raise click.ClickException(
+                    f"{exc}: stopped before losing anything (a fact may be on both "
+                    "entities); re-run repair to finish"
+                )
             click.echo(f"  applied: {rewritten} entities rewritten")
 
     if not apply_changes:

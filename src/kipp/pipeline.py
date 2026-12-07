@@ -35,9 +35,9 @@ from kipp.extract import (
     build_entity_index,
     extract_events_with_index,
 )
-from kipp.facts import write_entity
+from kipp.facts import update_entity
 from kipp.merge import merge
-from kipp.models import Fact
+from kipp.models import Entity, Fact
 
 DEFAULT_BATCH_SIZE = 200
 
@@ -119,14 +119,20 @@ def run_extraction(
             match_untagged=match_untagged,
         )
 
-        # Enrich matched entities. merge() mutates the (shared) entity object in
-        # the index, so repeated matches across batches accumulate correctly.
+        # Enrich matched entities. Each merge starts from a fresh read so a
+        # concurrent store isn't overwritten; the index's copy is refreshed
+        # with the result, so its embeddings carry over to later matches.
         for sentence, entity in result.matched:
-            merged = merge(
-                entity, [Fact(text=sentence, added=today, source="extract")],
-                embedder, now=now,
-            )
-            write_entity(client, merged, embedder, domain=domain)
+            def change(fresh: Entity, entity: Entity = entity, sentence: str = sentence) -> Entity:
+                _reuse_embeddings(fresh, entity)
+                return merge(
+                    fresh, [Fact(text=sentence, added=today, source="extract")],
+                    embedder, now=now,
+                )
+
+            merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
+            if merged is not None:  # None: deleted since the run started; not resurrected
+                entity.facts = merged.facts
 
         # Mark extracted ONLY events that enriched an entity, per batch, so a
         # kill mid-run preserves completed batches. Fully-unmatched events stay
@@ -162,3 +168,11 @@ def run_extraction(
         "matched_events": len(matched_event_ids),
         "unmatched_samples": unmatched_samples,
     }
+
+
+def _reuse_embeddings(fresh: Entity, cached: Entity) -> None:
+    """Give ``fresh``'s facts the embeddings ``cached`` already holds for the same text."""
+    known = {f.text: f.embedding for f in cached.facts if f.embedding is not None}
+    for f in fresh.facts:
+        if f.embedding is None:
+            f.embedding = known.get(f.text)

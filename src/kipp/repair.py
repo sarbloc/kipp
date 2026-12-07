@@ -105,6 +105,11 @@ def apply_repair(
     moves the leftover copy again and it dedups on landing. Known limitation:
     that recovery re-adds the copy's hit_count (scoring only — no fact is
     lost). Restore the pre-repair snapshot if exact counts matter.
+
+    Entities are written at the revision ``entities`` were read at, so a
+    store since then raises ``WriteConflict`` instead of being overwritten.
+    The ordering above means a conflict, like a crash, can leave a duplicate
+    but never a loss; re-plan and re-run.
     """
     by_id = {e.id: e for e in entities}
     leaving = {id(m.fact) for m in plan.moves}
@@ -125,7 +130,9 @@ def apply_repair(
         write_entity(client, entity, embedder, domain=domain, now=now)
 
     for target in targets.values():
-        write(replace(target, facts=target.facts + outgoing.get(target.id, [])))
+        staged = replace(target, facts=target.facts + outgoing.get(target.id, []))
+        write(staged)
+        target.rev = staged.rev  # the final write must follow our own staged one
     touched = {**targets, **{eid: by_id[eid] for eid in outgoing}}
     for entity in touched.values():
         write(entity)

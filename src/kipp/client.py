@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import uuid
 from datetime import datetime
 from typing import Optional
 
@@ -26,8 +27,11 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    HasIdCondition,
+    IsEmptyCondition,
     MatchAny,
     MatchValue,
+    PayloadField,
     PayloadSchemaType,
     PointStruct,
     TextIndexParams,
@@ -150,8 +154,17 @@ def entity_point_id(entity_id: str) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
-def entity_to_point(entity: Entity, vector: list[float]) -> PointStruct:
-    """Convert an Entity to a Qdrant PointStruct."""
+class WriteConflict(Exception):
+    """Another writer changed the entity since it was read; nothing was written."""
+
+    def __init__(self, entity_id: str, domain: str):
+        super().__init__(f"{domain}/{entity_id} changed since it was read; re-read and retry")
+        self.entity_id = entity_id
+        self.domain = domain
+
+
+def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None) -> PointStruct:
+    """Convert an Entity to a Qdrant PointStruct, stamped with revision ``rev``."""
     from kipp.merge import build_search_text
 
     payload = {
@@ -175,6 +188,8 @@ def entity_to_point(entity: Entity, vector: list[float]) -> PointStruct:
         "last_updated": entity.last_updated,
         "parent": entity.parent,
     }
+    if rev is not None:
+        payload["rev"] = rev
     return PointStruct(
         id=entity_point_id(entity.id),
         vector=vector,
@@ -207,6 +222,7 @@ def point_to_entity(point) -> Entity:
         facts=facts,
         last_updated=p.get("last_updated", ""),
         parent=p.get("parent"),
+        rev=p.get("rev") or "",
     )
 
 
@@ -243,10 +259,38 @@ def upsert_entity(
     enforced at the public write boundaries (``memory_store`` / CLI ``store`` /
     ``import``), not here, so the default ``is_current`` view stays equal to
     "valid now" (#24).
+
+    The write is conditional on ``entity.rev``, the revision it was read at:
+    if another writer has stored the entity since, nothing is written and
+    ``WriteConflict`` is raised. On success ``entity.rev`` holds the new
+    revision, so the same object can be written again.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
-    point = entity_to_point(entity, vector)
-    client.upsert(collection_name=collection_name(domain, kind), points=[point])
+    coll = collection_name(domain, kind)
+    rev = uuid.uuid4().hex
+    client.upsert(
+        collection_name=coll, points=[entity_to_point(entity, vector, rev)],
+        update_filter=_revision_filter(entity.rev),
+    )
+    # A filtered-out write is silently skipped, so read the revision back.
+    stored = client.retrieve(collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["rev"])
+    if not stored or (stored[0].payload or {}).get("rev") != rev:
+        raise WriteConflict(entity.id, domain)
+    entity.rev = rev
+
+
+def _revision_filter(rev: str | None) -> Filter:
+    """Matches the stored point only if it is still at revision ``rev``.
+
+    A point that doesn't exist is always written, so None (a new entity)
+    uses a filter that matches nothing: the write creates the entity, or is
+    skipped if someone else created it first.
+    """
+    if rev is None:
+        return Filter(must=[HasIdCondition(has_id=[])])
+    if rev == "":
+        return Filter(must=[IsEmptyCondition(is_empty=PayloadField(key="rev"))])
+    return Filter(must=[FieldCondition(key="rev", match=MatchValue(value=rev))])
 
 
 def delete_entity(

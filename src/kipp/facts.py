@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
 
@@ -27,6 +28,7 @@ from qdrant_client.models import (
 )
 
 from kipp.client import (
+    WriteConflict,
     collection_name,
     ensure_fact_collection,
     entity_point_id,
@@ -39,6 +41,8 @@ from kipp.models import Entity, Fact
 FACT_FETCH = 50      # entities fetched per fact search (grouped, so many-fact entities can't crowd others out)
 FACTS_PER_ENTITY = 30  # matched facts kept per entity, for ordering its facts (covers a search hit's word budget)
 SYNC_ATTEMPTS = 5
+# Read-modify-write rounds update_entity tries before giving up on a hot entity.
+WRITE_ATTEMPTS = 8
 _UPSERT_CHUNK = 100
 
 log = logging.getLogger(__name__)
@@ -138,6 +142,11 @@ def write_entity(
     Every write path goes through here so the fact index can't drift from the
     entity. ``upsert_entity`` is the low-level primitive underneath.
 
+    The entity write is conditional on the revision ``entity`` was read at
+    (``upsert_entity``): if another writer stored it since, ``WriteConflict``
+    is raised before anything is written. Read-modify-write callers use
+    ``update_entity``, which retries from a fresh read.
+
     The entity point is written before its fact points. Two writers racing on
     one entity could leave the index following the loser's facts, so after
     syncing, the stored entity is re-read and the index re-synced to it until
@@ -147,6 +156,44 @@ def write_entity(
     """
     upsert_entity(client, entity, embedder.embed(build_vector_text(entity, now=now)), domain=domain)
     sync_until_stable(client, entity, embedder, domain=domain)
+
+
+def update_entity(
+    client: QdrantClient,
+    embedder: EmbedderLike,
+    entity_id: str,
+    change: Callable[[Entity], Entity | None],
+    *,
+    domain: str = "shared",
+    now: datetime | None = None,
+    create: Callable[[], Entity] | None = None,
+) -> Entity | None:
+    """Read ``entity_id``, apply ``change``, write it; retry from a fresh read on conflict.
+
+    ``change`` gets the stored entity (or ``create()`` when it doesn't exist)
+    and returns the entity to write, or None to write nothing. It runs again
+    on every retry, so it must work from what it's given, not from state kept
+    between calls. Returns the written entity, or None when nothing was
+    written (no entity and no ``create``, or ``change`` declined).
+
+    Raises ``WriteConflict`` if other writers win every round.
+    """
+    for _ in range(WRITE_ATTEMPTS):
+        entity = get_entity(client, entity_id, domain=domain)
+        if entity is None:
+            if create is None:
+                return None
+            entity = create()
+        entity = change(entity)
+        if entity is None:
+            return None
+        try:
+            write_entity(client, entity, embedder, domain=domain, now=now)
+            return entity
+        except WriteConflict:
+            log.info("write conflict on %s/%s; retrying from a fresh read", domain, entity_id)
+    log.warning("write conflict on %s/%s: gave up after %d attempts", domain, entity_id, WRITE_ATTEMPTS)
+    raise WriteConflict(entity_id, domain)
 
 
 def sync_until_stable(

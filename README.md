@@ -41,7 +41,7 @@ agent this loop.
 
 ## Requirements
 
-- Docker (for Qdrant)
+- Docker (for Qdrant; an existing Qdrant must be server 1.16 or newer)
 - Python 3.11+ and [pipx](https://pipx.pypa.io/)
 - About 1 GB of disk to start: the Qdrant image plus the embedding model
   (`all-MiniLM-L6-v2`, about 90 MB, downloaded from Hugging Face on first use)

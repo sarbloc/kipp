@@ -49,6 +49,26 @@ docker compose up -d --wait
 Then make the same `QDRANT_API_KEY` visible to every KIPP process: your shell,
 your MCP client's `env` block, and `~/.config/kipp/env` for the timers.
 
+### Concurrent writers
+
+Several KIPP processes can write to one store at once: an MCP server per
+agent session, the CLI and the timers. Each entity carries a revision that
+changes on every write, and a write only lands if the entity is still at the
+revision it was read at. A process that loses the race re-reads the entity
+and applies its change again, up to 8 times. If it still loses, `memory_store`
+returns an error and the CLI exits non-zero; nothing is half-written, so retry
+it. Before this, the later of two overlapping writes silently dropped the
+other's facts.
+
+This needs Qdrant server 1.16 or newer (conditional upserts). The bundled
+compose file runs 1.20. Entities written by older KIPP versions have no
+revision yet. Their first write takes one and they're guarded from then on.
+No migration is needed.
+
+Two gaps remain. A tool that writes Qdrant points directly, without the
+revision check, still overwrites. And an entity deleted between another
+writer's read and write comes back with that writer's copy, as it did before.
+
 ## Housekeeping
 
 ```bash

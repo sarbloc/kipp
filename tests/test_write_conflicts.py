@@ -1,0 +1,220 @@
+"""Conditional entity writes: a write from a stale read is refused, never applied."""
+
+import uuid
+from datetime import datetime
+
+import pytest
+from qdrant_client import QdrantClient
+from qdrant_client.models import Distance, VectorParams
+
+import kipp.facts as facts_mod
+from kipp import mcp_server
+from kipp.client import (
+    ALL_COLLECTIONS,
+    WriteConflict,
+    collection_name,
+    delete_entity,
+    entity_to_point,
+    get_entity,
+    store_event,
+    upsert_entity,
+)
+from kipp.facts import WRITE_ATTEMPTS, update_entity, write_entity
+from kipp.maintenance import expire_facts
+from kipp.models import Entity, Fact
+from kipp.pipeline import run_extraction
+
+NOW = datetime(2026, 11, 20, 12, 0, 0)
+
+
+@pytest.fixture
+def client(embedder, monkeypatch):
+    dim = len(embedder.embed("dimension probe"))
+    c = QdrantClient(":memory:")
+    for name in ALL_COLLECTIONS:
+        c.create_collection(name, vectors_config=VectorParams(size=dim, distance=Distance.COSINE))
+    monkeypatch.setattr(mcp_server, "get_client", lambda *a, **k: c)
+    monkeypatch.setattr(mcp_server, "_embedder_instance", lambda: embedder)
+    return c
+
+
+def _entity(*texts, eid="person:alice"):
+    return Entity(id=eid, type="person",
+                  facts=[Fact(text=t, added="2026-11-01", source="test") for t in texts])
+
+
+def _texts(client, eid="person:alice", domain="shared"):
+    return [f.text for f in get_entity(client, eid, domain=domain).facts]
+
+
+def _current(client, eid="person:alice", domain="shared"):
+    return [f.text for f in get_entity(client, eid, domain=domain).facts if f.is_current]
+
+
+def test_a_write_from_a_stale_read_is_refused(client, embedder):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    first = get_entity(client, "person:alice")
+    second = get_entity(client, "person:alice")
+    first.facts.append(Fact(text="Works at Initech.", added="2026-11-02", source="a"))
+    write_entity(client, first, embedder, now=NOW)
+
+    second.facts.append(Fact(text="Allergic to penicillin.", added="2026-11-02", source="b"))
+    with pytest.raises(WriteConflict) as err:
+        write_entity(client, second, embedder, now=NOW)
+    assert (err.value.entity_id, err.value.domain) == ("person:alice", "shared")
+    assert _texts(client) == ["Lives in London.", "Works at Initech."]
+
+
+def test_two_creates_of_one_entity_conflict(client, embedder):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    with pytest.raises(WriteConflict):
+        write_entity(client, _entity("Lives in Leeds."), embedder, now=NOW)
+    assert _texts(client) == ["Lives in London."]
+
+
+def test_each_successful_write_moves_the_revision_on(client, embedder):
+    entity = _entity("Lives in London.")
+    write_entity(client, entity, embedder, now=NOW)
+    first = entity.rev
+    entity.facts.append(Fact(text="Works at Initech.", added="2026-11-02", source="a"))
+    write_entity(client, entity, embedder, now=NOW)  # the writer's own copy stays usable
+    assert first and entity.rev and entity.rev != first
+    assert get_entity(client, "person:alice").rev == entity.rev
+
+
+def test_an_entity_stored_before_revisions_takes_one_write_then_guards(client, embedder):
+    legacy = _entity("Lives in London.")
+    client.upsert(collection_name("shared", "entities"),
+                  [entity_to_point(legacy, embedder.embed("x"))])  # no rev in the payload
+    first = get_entity(client, "person:alice")
+    second = get_entity(client, "person:alice")
+    assert first.rev == "" and second.rev == ""
+
+    first.facts.append(Fact(text="Works at Initech.", added="2026-11-02", source="a"))
+    write_entity(client, first, embedder, now=NOW)
+    with pytest.raises(WriteConflict):
+        write_entity(client, second, embedder, now=NOW)
+    assert _texts(client) == ["Lives in London.", "Works at Initech."]
+
+
+def test_decisions_are_guarded_too(client, embedder):
+    d = Entity(id="decision:db", type="decision",
+               facts=[Fact(text="Use Postgres.", added="2026-11-01", source="t")])
+    upsert_entity(client, d, embedder.embed("x"))
+    stale = get_entity(client, "decision:db")
+    d.facts.append(Fact(text="Pin version 16.", added="2026-11-02", source="t"))
+    upsert_entity(client, d, embedder.embed("x"))
+    with pytest.raises(WriteConflict):
+        upsert_entity(client, stale, embedder.embed("x"))
+
+
+def test_update_entity_retries_from_a_fresh_read(client, embedder):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    calls = {"n": 0}
+
+    def change(entity):
+        calls["n"] += 1
+        if calls["n"] == 1:  # another writer lands between our read and our write
+            other = get_entity(client, "person:alice")
+            other.facts.append(Fact(text="Works at Initech.", added="2026-11-02", source="b"))
+            write_entity(client, other, embedder, now=NOW)
+        entity.facts.append(Fact(text="Allergic to penicillin.", added="2026-11-02", source="a"))
+        return entity
+
+    update_entity(client, embedder, "person:alice", change, now=NOW)
+    assert calls["n"] == 2
+    assert sorted(_texts(client)) == ["Allergic to penicillin.", "Lives in London.", "Works at Initech."]
+
+
+def test_update_entity_gives_up_after_its_attempts(client, embedder, caplog):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    calls = {"n": 0}
+
+    def change(entity):
+        calls["n"] += 1
+        other = get_entity(client, "person:alice")
+        other.facts.append(Fact(text=f"Fact {calls['n']}.", added="2026-11-02", source="b"))
+        write_entity(client, other, embedder, now=NOW)
+        entity.facts.append(Fact(text="Never lands.", added="2026-11-02", source="a"))
+        return entity
+
+    with pytest.raises(WriteConflict):
+        update_entity(client, embedder, "person:alice", change, now=NOW)
+    assert calls["n"] == WRITE_ATTEMPTS
+    assert "Never lands." not in _texts(client)
+    assert len(_texts(client)) == 1 + WRITE_ATTEMPTS
+    assert "gave up" in caplog.text
+
+
+def test_update_entity_skips_a_missing_entity_without_create(client, embedder):
+    assert update_entity(client, embedder, "person:nobody", lambda e: e, now=NOW) is None
+    assert get_entity(client, "person:nobody") is None
+
+
+def test_racing_memory_stores_keep_both_facts(client, embedder, monkeypatch):
+    mcp_server.memory_store("person", "alice", "Lives in London.")
+    real, state = facts_mod.write_entity, {"raced": False}
+
+    def racing(client_, entity, *a, **kw):
+        if not state["raced"]:  # a second memory_store lands while the first is mid-write
+            state["raced"] = True
+            mcp_server.memory_store("person", "alice", "Works at Initech.")
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(facts_mod, "write_entity", racing)
+    out = mcp_server.memory_store("person", "alice", "Allergic to penicillin.")
+    assert out["facts"] == 3
+    assert sorted(_texts(client)) == ["Allergic to penicillin.", "Lives in London.", "Works at Initech."]
+
+
+def test_a_supersession_racing_a_store_keeps_both(client, embedder, monkeypatch):
+    mcp_server.memory_store("person", "alice", "Lives in London.")
+    real, state = facts_mod.write_entity, {"raced": False}
+
+    def racing(client_, entity, *a, **kw):
+        if not state["raced"]:
+            state["raced"] = True
+            mcp_server.memory_store("person", "alice", "Plays chess.")
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(facts_mod, "write_entity", racing)
+    out = mcp_server.memory_store("person", "alice", "Lives in Leeds.", supersedes="Lives in London.")
+    assert out["superseded"] == "Lives in London."
+    assert sorted(_current(client)) == ["Lives in Leeds.", "Plays chess."]
+    assert "Lives in London." in _texts(client)  # kept as history
+
+
+def test_expire_keeps_a_fact_stored_after_its_scroll(client, embedder, monkeypatch):
+    seeded = _entity("Lives in London.", "Short-lived.")
+    seeded.facts[1].expires = "2026-11-10T00:00:00"
+    write_entity(client, seeded, embedder, now=NOW)
+    real, state = facts_mod.get_entity, {"raced": False}
+
+    def racing_read(client_, eid, **kw):
+        if not state["raced"]:  # a store lands after expire scrolled, before it re-reads
+            state["raced"] = True
+            other = real(client_, eid, **kw)
+            other.facts.append(Fact(text="Works at Initech.", added="2026-11-15", source="b"))
+            write_entity(client_, other, embedder, now=NOW)
+        return real(client_, eid, **kw)
+
+    monkeypatch.setattr(facts_mod, "get_entity", racing_read)
+    assert expire_facts(client, embedder, "shared", NOW) == 1
+    assert state["raced"]
+    assert sorted(_texts(client)) == ["Lives in London.", "Works at Initech."]
+
+
+def test_extraction_does_not_resurrect_an_entity_deleted_mid_run(client, embedder, monkeypatch):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    real = facts_mod.get_entity
+
+    def deleted_first(client_, eid, **kw):
+        delete_entity(client_, eid, **kw)
+        return real(client_, eid, **kw)
+
+    monkeypatch.setattr(facts_mod, "get_entity", deleted_first)
+    summary = run_extraction(client, embedder, now=NOW)
+    assert summary["matched"] == 1  # it did try to write alice
+    assert get_entity(client, "person:alice") is None

@@ -8,6 +8,24 @@ from kipp.embedder import MockEmbedder
 
 
 @pytest.fixture
+def raw_upsert():
+    """Write an entity with no revision check, as an older kipp or another tool would.
+
+    For staging a stale writer clobbering newer data, which kipp's own
+    conditional writes refuse to do.
+    """
+    import uuid
+
+    from kipp.client import collection_name, entity_to_point
+
+    def write(client, entity, vector, *, domain="shared"):
+        kind = "decisions" if entity.type == "decision" else "entities"
+        client.upsert(collection_name(domain, kind), [entity_to_point(entity, vector, uuid.uuid4().hex)])
+
+    return write
+
+
+@pytest.fixture
 def embedder():
     return MockEmbedder(dims=48)
 

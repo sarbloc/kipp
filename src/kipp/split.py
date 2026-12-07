@@ -28,7 +28,7 @@ from typing import Protocol, Sequence
 import numpy as np
 from qdrant_client import QdrantClient
 
-from kipp.client import get_entity, list_children
+from kipp.client import WriteConflict, get_entity, list_children
 from kipp.facts import sync_until_stable, write_entity
 from kipp.merge import longer_lifetime
 from kipp.models import Entity, Fact
@@ -233,7 +233,10 @@ def move_facts(
     superseded a selected fact, say), the copies this call wrote are taken
     back off the target and the new selection written, before the source is
     touched. Before the source write, the target is re-read: a fact a
-    concurrent write knocked off it stays on the source.
+    concurrent write knocked off it stays on the source. Both writes are
+    conditional (``write_entity``): a target write that loses a race is
+    retried from a fresh read, and the source write re-reads and drops the
+    moved facts again.
 
     With ``apply=False`` nothing is written; the result says what would move.
     """
@@ -301,9 +304,17 @@ def _move(
                 id=target_id, type=target_type, parent=source_id,
             )
             target.facts = _without(target.facts, appended)
-        appended = _land(target, facts)
+        added = _land(target, facts)
         target.last_updated = now.isoformat()
-        write_entity(client, target, embedder, domain=domain, now=now)
+        try:
+            write_entity(client, target, embedder, domain=domain, now=now)
+        except WriteConflict:
+            # Another write reached the target since we read it; ours didn't
+            # land, so the store still holds the previous attempt's copies.
+            log.info("move %s -> %s (%s): target changed meanwhile; retrying",
+                     source_id, target_id, domain)
+            continue
+        appended = added
         landed = facts
         # Re-read so a write that landed since the first read isn't clobbered.
         fresh = get_entity(client, source_id, domain=domain)
@@ -332,9 +343,8 @@ def _move(
                 domain, len(landed) - len(safe), len(landed),
             )
         if safe:
-            fresh.facts = _without(fresh.facts, safe)
-            fresh.last_updated = now.isoformat()
-            write_entity(client, fresh, embedder, domain=domain, now=now)
+            fresh = _drop_from_source(client, embedder, fresh, safe, target_id,
+                                      domain=domain, now=now)
 
         landed = safe
 
@@ -350,6 +360,34 @@ def _move(
     result.source_facts = _current(fresh) if fresh is not None else 0
     result.target_facts = _current(target)
     return result
+
+
+def _drop_from_source(
+    client: QdrantClient, embedder: EmbedderLike, source: Entity, moved: list[Fact],
+    target_id: str, *, domain: str, now: datetime,
+) -> Entity | None:
+    """Write ``source`` without ``moved``, re-reading when another write got there first.
+
+    Returns the source as stored, or None if it was deleted meanwhile. If it
+    keeps changing, the moved facts stay on both entities: a re-run finishes.
+    """
+    fresh: Entity | None = source
+    for _ in range(MOVE_ATTEMPTS):
+        fresh.facts = _without(fresh.facts, moved)
+        fresh.last_updated = now.isoformat()
+        try:
+            write_entity(client, fresh, embedder, domain=domain, now=now)
+            return fresh
+        except WriteConflict:
+            fresh = get_entity(client, source.id, domain=domain)
+            if fresh is None:
+                return None
+    log.warning(
+        "move %s -> %s (%s): the source changed on each of %d attempts; the moved "
+        "facts stay on both entities (run the move again)", source.id, target_id,
+        domain, MOVE_ATTEMPTS,
+    )
+    return get_entity(client, source.id, domain=domain)
 
 
 def _state(fact: Fact) -> tuple:

@@ -850,7 +850,7 @@ def test_plan_filing_history_apart_from_its_replacement_is_rejected(client, emb)
 
 
 @pytest.mark.parametrize("clobber", ["stale write", "delete"])
-def test_facts_knocked_off_the_target_stay_on_the_source(client, emb, monkeypatch, caplog, clobber):
+def test_facts_knocked_off_the_target_stay_on_the_source(client, emb, monkeypatch, caplog, clobber, raw_upsert):
     _seed(client, emb, _alice())
     _seed(client, emb, Entity(id="person:alice-health", type="person", facts=[_fact("Has a knee brace.")]))
     stale = get_entity(client, "person:alice-health", domain="personal")
@@ -861,8 +861,8 @@ def test_facts_knocked_off_the_target_stay_on_the_source(client, emb, monkeypatc
         if entity.id == "person:alice-health":
             if clobber == "delete":
                 delete_entity(client, "person:alice-health", domain="personal")
-            else:
-                real(client_, stale, emb, domain="personal", now=NOW)
+            else:  # a writer that skips the revision check (an older kipp)
+                raw_upsert(client_, stale, emb.embed("x"), domain="personal")
 
     monkeypatch.setattr(split_mod, "write_entity", racing_store)
     r = move_facts(client, emb, "person:alice", "person:alice-health", ["Allergic to penicillin."],
@@ -895,7 +895,7 @@ def test_history_with_two_candidate_replacements_on_one_day_stays_put(client, em
     assert "Uses Windows." in _texts(get_entity(client, "person:alice", domain="personal"))
 
 
-def test_a_stale_target_write_that_drops_metadata_keeps_the_source_copy(client, emb, monkeypatch, caplog):
+def test_a_stale_target_write_that_drops_metadata_keeps_the_source_copy(client, emb, monkeypatch, caplog, raw_upsert):
     _seed(client, emb, Entity(id="person:alice", type="person",
                               facts=[_fact("Allergic to penicillin.", hit_count=9)]))
     _seed(client, emb, Entity(id="person:alice-health", type="person",
@@ -905,8 +905,8 @@ def test_a_stale_target_write_that_drops_metadata_keeps_the_source_copy(client, 
 
     def racing_store(client_, entity, *a, **kw):
         real(client_, entity, *a, **kw)
-        if entity.id == "person:alice-health":
-            real(client_, stale, emb, domain="personal", now=NOW)
+        if entity.id == "person:alice-health":  # a writer that skips the revision check
+            raw_upsert(client_, stale, emb.embed("x"), domain="personal")
 
     monkeypatch.setattr(split_mod, "write_entity", racing_store)
     move_facts(client, emb, "person:alice", "person:alice-health", ["Allergic to penicillin."],
