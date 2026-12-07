@@ -28,6 +28,7 @@ from typing import Any, Callable, Optional
 from kipp.client import (
     WriteConflict,
     WriteUnconfirmed,
+    event_settled,
     get_unextracted_events,
     mark_event_extracted,
     mark_event_set_aside,
@@ -136,10 +137,16 @@ def run_extraction(
 
         enriched: set[str] = set()
         for event_id, targets in writes.items():
+            if event_settled(client, event_id, domain=domain):
+                continue  # another run settled it since this one fetched it
             outcomes = [
-                _apply(client, embedder, entity, sentences, domain=domain, now=now, today=today)
+                _apply(client, embedder, event_id, entity, sentences,
+                       domain=domain, now=now, today=today)
                 for entity, sentences in targets.values()
             ]
+            if "settled" in outcomes:
+                log.info("extract: event %s settled by another run meanwhile", event_id)
+                continue
             # Each event is settled as soon as it's done, so a kill replays
             # at most the event in flight.
             if all(o == "landed" for o in outcomes):
@@ -189,11 +196,21 @@ def run_extraction(
 
 
 def _apply(
-    client, embedder, entity: Entity, sentences: list[str], *,
+    client, embedder, event_id: str, entity: Entity, sentences: list[str], *,
     domain: str, now: datetime, today: str,
 ) -> str:
-    """Merge one event's sentences into ``entity``: landed, skipped or unconfirmed."""
-    def change(fresh: Entity) -> Entity:
+    """Merge one event's sentences into ``entity``.
+
+    Returns landed, skipped, unconfirmed, or settled (another run settled the
+    event while this one was retrying a conflict: applying it would double it).
+    """
+    attempts = {"n": 0, "settled": False}
+
+    def change(fresh: Entity) -> Entity | None:
+        attempts["n"] += 1
+        if attempts["n"] > 1 and event_settled(client, event_id, domain=domain):
+            attempts["settled"] = True
+            return None
         _reuse_embeddings(fresh, entity)
         new = [Fact(text=s, added=today, source="extract") for s in sentences]
         return merge(fresh, new, embedder, now=now)
@@ -208,6 +225,8 @@ def _apply(
     except WriteUnconfirmed as exc:
         log.warning("extract: %s", exc)
         return "unconfirmed"
+    if attempts["settled"]:
+        return "settled"
     if merged is None:
         # Deleted while being written: it may have landed first, and a replay
         # after a re-create would bring back what the delete removed.

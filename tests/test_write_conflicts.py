@@ -576,6 +576,40 @@ def test_extraction_sets_aside_an_event_whose_entity_went_during_the_write(clien
     assert _texts(client) == ["Unrelated."]
 
 
+def test_an_extraction_retry_skips_an_event_another_run_settled(client, embedder, monkeypatch):
+    from kipp.client import mark_event_extracted
+
+    write_entity(client, _entity("Plays chess."), embedder, now=NOW)
+    event_id = str(uuid.uuid4())
+    text = "[person:alice] Plays chess."
+    store_event(client, event_id, text, embedder.embed(text), NOW.isoformat())
+    real, state = facts_mod.write_entity, {"n": 0}
+
+    def other_run_wins_first(client_, entity, *a, **kw):
+        state["n"] += 1
+        if state["n"] == 1:  # another extractor applies and settles the event first
+            mark_event_extracted(client_, event_id)
+            raise WriteConflict(entity.id, "shared")
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(facts_mod, "write_entity", other_run_wins_first)
+    summary = run_extraction(client, embedder, now=NOW)
+    assert state["n"] == 1
+    assert get_entity(client, "person:alice").facts[0].hit_count == 1
+    assert summary["set_aside_events"] == []
+
+
+def test_a_set_aside_event_is_not_requeued_by_capture(client, embedder):
+    from kipp.client import mark_event_set_aside, retired_events
+
+    event_id = str(uuid.uuid4())
+    store_event(client, event_id, "text", embedder.embed("text"), NOW.isoformat())
+    client.set_payload("events", payload={"extracted": True, "superseded_by": "x"}, points=[event_id])
+    assert retired_events(client, [event_id], domain="shared") == {event_id: True}
+    mark_event_set_aside(client, event_id, "unconfirmed")
+    assert retired_events(client, [event_id], domain="shared") == {event_id: False}
+
+
 def test_extraction_writes_a_tagged_event_whole_or_not_at_all(client, embedder, monkeypatch):
     from kipp.client import get_unextracted_events
 

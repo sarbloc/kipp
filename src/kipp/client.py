@@ -492,16 +492,27 @@ def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -
     """For each of ``event_ids`` that exists in the domain's events: retired, never resolved?
 
     Retired means a capture flush replaced it (``superseded_by``); a resolved
-    event (``mark_event_extracted``) counts as handled whatever else happened.
+    event (``mark_event_extracted``) or one extraction set aside
+    (``mark_event_set_aside``) counts as handled whatever else happened.
     """
     points = client.retrieve(
         collection_name=collection_name(domain, "events"), ids=event_ids,
-        with_payload=["superseded_by", "resolved"], with_vectors=False,
+        with_payload=["superseded_by", "resolved", "set_aside"], with_vectors=False,
     )
     return {
-        str(p.id): bool((p.payload or {}).get("superseded_by")) and not (p.payload or {}).get("resolved")
+        str(p.id): bool((p.payload or {}).get("superseded_by"))
+        and not (p.payload or {}).get("resolved") and not (p.payload or {}).get("set_aside")
         for p in points
     }
+
+
+def event_settled(client: QdrantClient, event_id: str, *, domain: str = "shared") -> bool:
+    """Whether an event is out of the extraction queue (extracted, or gone)."""
+    points = client.retrieve(
+        collection_name=collection_name(domain, "events"), ids=[event_id],
+        with_payload=["extracted"], with_vectors=False,
+    )
+    return not points or bool((points[0].payload or {}).get("extracted"))
 
 
 def requeue_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> None:

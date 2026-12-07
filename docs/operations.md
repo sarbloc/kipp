@@ -78,7 +78,12 @@ or with untagged matching one entity written and another not) is set aside: `set
 reason, the run summary lists it (`set_aside_events`, and `SET ASIDE` lines
 from `kipp extract`), and it's never replayed automatically, since a replay
 could re-assert a fact superseded since. Check its entities and re-store
-what's missing.
+what's missing. Capture never requeues a set-aside event.
+
+Two extraction runs over one domain at once can still both apply an event
+they both fetched; a run skips an event another run settled before it got
+there, or while it was retrying. Run one extractor per domain (the timers
+do).
 
 This needs Qdrant server 1.17 or newer (conditional writes). The bundled
 compose file runs 1.20. Entities written by older KIPP versions have no
