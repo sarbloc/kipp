@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
 
@@ -27,6 +28,7 @@ from qdrant_client.models import (
 )
 
 from kipp.client import (
+    WriteConflict,
     collection_name,
     ensure_fact_collection,
     entity_point_id,
@@ -39,6 +41,8 @@ from kipp.models import Entity, Fact
 FACT_FETCH = 50      # entities fetched per fact search (grouped, so many-fact entities can't crowd others out)
 FACTS_PER_ENTITY = 30  # matched facts kept per entity, for ordering its facts (covers a search hit's word budget)
 SYNC_ATTEMPTS = 5
+# Read-modify-write rounds update_entity tries before giving up on a hot entity.
+WRITE_ATTEMPTS = 8
 _UPSERT_CHUNK = 100
 
 log = logging.getLogger(__name__)
@@ -132,11 +136,16 @@ def write_entity(
     *,
     domain: str = "shared",
     now: datetime | None = None,
-) -> None:
+) -> bool:
     """Persist ``entity``: its point (vector from ``build_vector_text``) and its fact points.
 
     Every write path goes through here so the fact index can't drift from the
     entity. ``upsert_entity`` is the low-level primitive underneath.
+
+    The entity write is conditional on the revision ``entity`` was read at
+    (``upsert_entity``): if another writer stored it since, ``WriteConflict``
+    is raised before anything is written. Read-modify-write callers use
+    ``update_entity``, which retries from a fresh read.
 
     The entity point is written before its fact points. Two writers racing on
     one entity could leave the index following the loser's facts, so after
@@ -144,9 +153,79 @@ def write_entity(
     they agree. A writer that lands after our last re-read syncs after it, so
     the index converges unless this loop runs out first, which is logged:
     the entity itself is stored, and ``kipp reindex`` repairs the index.
+
+    Returns False if the entity was deleted since it was read (nothing is
+    re-created), True otherwise.
     """
-    upsert_entity(client, entity, embedder.embed(build_vector_text(entity, now=now)), domain=domain)
+    if not upsert_entity(client, entity, embedder.embed(build_vector_text(entity, now=now)), domain=domain):
+        return False  # deleted meanwhile, fact points with it; indexing now would orphan them
     sync_until_stable(client, entity, embedder, domain=domain)
+    return True
+
+
+def update_entity(
+    client: QdrantClient,
+    embedder: EmbedderLike,
+    entity_id: str,
+    change: Callable[[Entity], Entity | None],
+    *,
+    domain: str = "shared",
+    now: datetime | None = None,
+    create: Callable[[], Entity] | None = None,
+) -> Entity | None:
+    """Read ``entity_id``, apply ``change``, write it; retry from a fresh read on conflict.
+
+    ``change`` gets the stored entity (or ``create()`` when it doesn't exist)
+    and returns the entity to write, or None to write nothing. It runs again
+    on every retry, so it must work from what it's given, not from state kept
+    between calls. Returns the written entity, or None when nothing was
+    written (no entity and no ``create``, or ``change`` declined) or the
+    entity was deleted while it was being written.
+
+    Raises ``WriteConflict`` if other writers win every round.
+    """
+    return update_entity_outcome(
+        client, embedder, entity_id, change, domain=domain, now=now, create=create,
+    )[0]
+
+
+def update_entity_outcome(
+    client: QdrantClient,
+    embedder: EmbedderLike,
+    entity_id: str,
+    change: Callable[[Entity], Entity | None],
+    *,
+    domain: str = "shared",
+    now: datetime | None = None,
+    create: Callable[[], Entity] | None = None,
+) -> tuple[Entity | None, bool]:
+    """``update_entity``, plus whether its final attempt sent a write.
+
+    None with True: the entity was deleted while being written, so the write
+    may have landed before the delete. None with False: nothing was sent.
+    """
+    seen = False
+    for _ in range(WRITE_ATTEMPTS):
+        entity = get_entity(client, entity_id, domain=domain)
+        if entity is None:
+            if create is None or seen:  # seen: deleted since an earlier attempt; not re-created
+                return None, False
+            entity = create()
+        seen = entity.rev is not None
+        entity = change(entity)
+        if entity is None:
+            return None, False
+        try:
+            if not write_entity(client, entity, embedder, domain=domain, now=now):
+                # Deleted under us. Our write may have landed first, so a retry
+                # (or create) could bring back what the delete removed.
+                log.info("%s/%s was deleted while writing it; not re-created", domain, entity_id)
+                return None, True
+            return entity, True
+        except WriteConflict:
+            log.info("write conflict on %s/%s; retrying from a fresh read", domain, entity_id)
+    log.warning("write conflict on %s/%s: gave up after %d attempts", domain, entity_id, WRITE_ATTEMPTS)
+    raise WriteConflict(entity_id, domain)
 
 
 def sync_until_stable(

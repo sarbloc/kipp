@@ -181,12 +181,13 @@ def test_write_entity_resyncs_when_another_writer_lands(client, monkeypatch):
     the index following our (now stale) facts."""
     emb = _Embedder()
     ours = _entity(facts=("Lives in London.",))
-    theirs = _entity(facts=("Lives in London.", "Moved to Leeds."))
     real_sync, calls = facts_mod.sync_fact_points, {"n": 0}
 
     def racing_sync(client, entity, embedder, *, domain):
         calls["n"] += 1
-        if calls["n"] == 1:  # the other writer lands first, entity and points
+        if calls["n"] == 1:  # the other writer reads ours, then lands first, entity and points
+            theirs = get_entity(client, entity.id, domain=domain)
+            theirs.facts = _entity(facts=("Lives in London.", "Moved to Leeds.")).facts
             upsert_entity(client, theirs, emb.embed("x"), domain=domain)
             real_sync(client, theirs, embedder, domain=domain)
         real_sync(client, entity, embedder, domain=domain)
@@ -360,7 +361,6 @@ def test_prune_revive_rereads_until_stable(client, monkeypatch):
     """A store landing between the revive's read and its sync must win."""
     emb = _Embedder()
     ghost = _entity("person:ghost", ("Old.",))
-    newer = _entity("person:ghost", ("Old.", "Newer."))
     sync_fact_points(client, ghost, emb, domain="shared")
     real_delete, real_sync = client.delete, facts_mod.sync_fact_points
     state = {"recreated": False, "raced": False}
@@ -372,8 +372,10 @@ def test_prune_revive_rereads_until_stable(client, monkeypatch):
             upsert_entity(client, ghost, emb.embed("x"))
 
     def sync_racing(client_, entity, embedder, *, domain, rebuild=False):
-        if not state["raced"]:  # the newer store lands and finishes first
+        if not state["raced"]:  # the newer store reads the revived entity, lands and finishes first
             state["raced"] = True
+            newer = get_entity(client, "person:ghost")
+            newer.facts = _entity("person:ghost", ("Old.", "Newer.")).facts
             upsert_entity(client, newer, emb.embed("x"))
             real_sync(client_, newer, embedder, domain=domain)
         real_sync(client_, entity, embedder, domain=domain, rebuild=rebuild)

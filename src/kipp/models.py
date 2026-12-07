@@ -59,6 +59,17 @@ class Entity:
     # Topic entities split out of a bigger one point back at it (#52), e.g.
     # person:alice-health -> person:alice. Same domain; None for top-level.
     parent: Optional[str] = None
+    # Storage revision, set by every read and successful write. A write lands
+    # only if the stored revision still equals this one, so a writer working
+    # from a stale copy can't overwrite a newer write. None: not read from the
+    # store (a new entity); "": stored before revisions existed.
+    rev: Optional[str] = field(default=None, compare=False, repr=False)
+    # Recent revisions, newest last, as read. Each write carries them forward,
+    # so a writer can tell its write landed even if another followed it.
+    revs: list[str] = field(default_factory=list, compare=False, repr=False)
+    # The revision that created this incarnation of the stored point; a
+    # delete and re-create starts a new one.
+    born: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 @dataclass

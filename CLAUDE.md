@@ -48,6 +48,8 @@ The four kinds:
 - **`decisions`** — architectural/strategic choices. Same structure as entities but permanent, never expire.
 - **`facts`** — search index: one point per fact of every entity/decision, vector from `"[type] id: fact"`. Derived, never the record of truth; superseded facts stay indexed with `current: false`. Write entities through `facts.write_entity` (not `upsert_entity`) so the index stays in sync; `kipp reindex` backfills it.
 
+Entity writes are conditional (compare-and-set): each entity point carries a `rev` payload, `upsert_entity` writes with a Qdrant `update_filter` on the revision it was read at (`update_mode` update-only; creates insert-only, so a write never re-creates a deleted entity), and raises `WriteConflict` if another writer got there first. Read-modify-write code uses `facts.update_entity(client, embedder, id, change)`, which re-reads and re-applies `change` on conflict. `Entity.rev`: `None` = not read from the store (create only), `""` = stored before revisions. The point also keeps `revs` (last 16 revisions, carried forward by each write) and `born` (the revision that created this incarnation of the point). The read-back after a write retries (`WriteConflict`) only on proof it was skipped: its base revision is still in the same incarnation's history. A point gone at read-back counts as landed (no retry, no fact-point sync). Anything else not provably landed (different incarnation, `born` erased by a pre-revision writer, base evicted, a create that found the point taken) raises `WriteUnconfirmed`, which is never retried. Both errors subclass `WriteError`. Needs Qdrant server 1.17+.
+
 ### Key modules (`src/kipp/`)
 
 | File | Purpose |
@@ -59,7 +61,7 @@ The four kinds:
 | `models.py` | Dataclasses: Fact, Entity, Event |
 | `merge.py` | Merge, compact, dedup, search text (keyword payload) and vector text (clipped, issue #49) |
 | `extract.py` | Event → entity extraction (sentence splitting, matching) |
-| `facts.py` | Per-fact search points: `write_entity` (the one write path), sync, orphan prune, fact search |
+| `facts.py` | Per-fact search points: `write_entity` (the one write path), `update_entity` (read-modify-write with retry), sync, orphan prune, fact search |
 | `search.py` | Entity vector + fact vector (max) + text + filter search fusion |
 | `maintenance.py` | expire, compact, `reindex` (vectors, `search_text`, fact points) |
 | `export.py` | Export/import (JSON and markdown formats) |

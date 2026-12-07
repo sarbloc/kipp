@@ -104,6 +104,8 @@ def repair_absorbers(entities: list[Entity], embedder, now: datetime) -> set[tup
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         ensure_collections(scratch)
+    for e in entities:  # new to the scratch store: written insert-only, not as stale updates
+        e.rev, e.revs, e.born = None, [], None
     by_id = {e.id: e for e in entities}
     plan = plan_repair(entities)
     apply_repair(scratch, embedder, "shared", entities, plan, now)

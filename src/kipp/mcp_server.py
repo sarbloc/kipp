@@ -31,7 +31,7 @@ from kipp.client import (
     store_event,
 )
 from kipp.extract import MATCH_THRESHOLD
-from kipp.facts import write_entity
+from kipp.facts import update_entity
 from kipp.merge import (
     compact,
     current_fact_count,
@@ -160,28 +160,33 @@ def memory_store(
     if parent is not None:
         check_parent(client, full_id, parent, domain=domain)
 
-    existing = get_entity(client, full_id, domain=domain)
-    if existing is None:
-        existing = Entity(id=full_id, type=entity_type)
-    if parent is not None:
-        existing.parent = parent
-
     superseded = None
-    if supersedes:
-        # Record supersession before merging the replacement, so the old fact is
-        # already historical and the new one merges as a current fact. The agent
-        # decides WHAT supersedes WHAT; the core just records it (issue #21).
-        # Close the old fact exactly when the replacement starts (its valid_from,
-        # falling back to today): a backdated replacement must end the old fact at
-        # the same date, or an as-of query in the gap sees both as valid.
-        marked = mark_superseded(
-            existing, supersedes, by=content, on_date=valid_from or today,
-        )
-        superseded = marked.text if marked is not None else None
 
-    new_fact = Fact(text=content, added=today, source="mcp:store", valid_from=valid_from)
-    merged = merge(existing, [new_fact], embedder, now=now)
-    write_entity(client, merged, embedder, domain=domain)
+    def change(existing: Entity) -> Entity:
+        nonlocal superseded
+        if parent is not None:
+            existing.parent = parent
+        superseded = None
+        if supersedes:
+            # Record supersession before merging the replacement, so the old fact is
+            # already historical and the new one merges as a current fact. The agent
+            # decides WHAT supersedes WHAT; the core just records it (issue #21).
+            # Close the old fact exactly when the replacement starts (its valid_from,
+            # falling back to today): a backdated replacement must end the old fact at
+            # the same date, or an as-of query in the gap sees both as valid.
+            marked = mark_superseded(
+                existing, supersedes, by=content, on_date=valid_from or today,
+            )
+            superseded = marked.text if marked is not None else None
+        new_fact = Fact(text=content, added=today, source="mcp:store", valid_from=valid_from)
+        return merge(existing, [new_fact], embedder, now=now)
+
+    merged = update_entity(
+        client, embedder, full_id, change, domain=domain,
+        create=lambda: Entity(id=full_id, type=entity_type),
+    )
+    if merged is None:
+        raise ValueError(f"{full_id} was deleted while storing this fact; store it again to re-create it")
 
     result: dict[str, Any] = {"id": full_id, "facts": current_fact_count(merged), "domain": domain}
     if supersedes:
@@ -408,14 +413,19 @@ def memory_extract(
     it misattributed most facts in practice (issue #33). Tag your memory_event
     text with its subject so it routes deterministically.
 
-    Events are processed in batches (batch_size); each batch upserts its
-    enriched entities and marks ONLY its matched events extracted before the
-    next batch, so a large backlog makes incremental, kill-safe progress.
+    Events are processed in batches (batch_size); each matched event is marked
+    extracted as soon as its writes land, so a large backlog makes
+    incremental, kill-safe progress.
     Fully-unmatched events stay unextracted so an external LLM agent can turn
     them into new entities via memory_store, then call memory_event_resolve.
     (Tradeoff: an event with a MIX of matched and unmatched sentences is marked
     extracted because >=1 matched, so its unmatched sentences are not separately
     surfaced. Acceptable for now.)
+
+    An event extraction may have partly or wholly applied (a write it couldn't
+    confirm, or one entity written and another not) is set aside rather than
+    replayed: it's listed in ``set_aside_events`` with the reason. Check its
+    entities with memory_get and re-store any fact that's missing.
 
     ``threshold`` is the cosine gate for a sentence→fact match, used only with
     ``match_untagged`` (default: the tuned MATCH_THRESHOLD).

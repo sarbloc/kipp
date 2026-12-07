@@ -49,6 +49,51 @@ docker compose up -d --wait
 Then make the same `QDRANT_API_KEY` visible to every KIPP process: your shell,
 your MCP client's `env` block, and `~/.config/kipp/env` for the timers.
 
+### Concurrent writers
+
+Several KIPP processes can write to one store at once: an MCP server per
+agent session, the CLI and the timers. Each entity carries a revision that
+changes on every write, and a write only lands if the entity is still at the
+revision it was read at. A process that loses the race re-reads the entity
+and applies its change again, up to 8 times. If it still loses, `memory_store`
+returns an error and the CLI exits non-zero; nothing is half-written, so retry
+it. Before this, the later of two overlapping writes silently dropped the
+other's facts.
+
+Rarely, a write can't be confirmed. Between the write and its check, the
+entity was rewritten 16 or more times, deleted and re-created, or rewritten
+by an older KIPP (which doesn't track revisions). Two processes creating the
+same new entity at the same moment also land here: one of them gets the
+error. KIPP reports that ("could not confirm the write landed") instead of
+retrying, because replaying a write that did land would apply it twice, or
+re-assert a fact superseded since. Check the entity with `kipp get` before
+writing again. Upgrade every process sharing a store together.
+
+Extraction writes each event's sentences to an entity in one write, settles
+each event as soon as it's done, and carries on with the rest. An event none
+of whose writes landed (lost the race 8 times, or its entity was already gone)
+stays pending for the next run. An event that may have partly or wholly
+landed (a write it couldn't confirm, an entity deleted while being written,
+or with untagged matching one entity written and another not) is set aside: `set_aside` on the event holds the
+reason, the run summary lists it (`set_aside_events`, and `SET ASIDE` lines
+from `kipp extract`), and it's never replayed automatically, since a replay
+could re-assert a fact superseded since. Check its entities and re-store
+what's missing. Capture never requeues a set-aside event.
+
+Two extraction runs over one domain at once can still both apply an event
+they both fetched; a run skips an event another run settled before it got
+there, or while it was retrying. Run one extractor per domain (the timers
+do).
+
+This needs Qdrant server 1.17 or newer (conditional writes). The bundled
+compose file runs 1.20. Entities written by older KIPP versions have no
+revision yet. Their first write takes one and they're guarded from then on.
+No migration is needed.
+
+One gap remains: a tool that writes Qdrant points directly, without the
+revision check, still overwrites. A write no longer re-creates an entity
+deleted since it was read.
+
 ## Housekeeping
 
 ```bash

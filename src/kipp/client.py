@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import uuid
 from datetime import datetime
 from typing import Optional
 
@@ -26,12 +27,15 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    IsEmptyCondition,
     MatchAny,
     MatchValue,
+    PayloadField,
     PayloadSchemaType,
     PointStruct,
     TextIndexParams,
     TokenizerType,
+    UpdateMode,
     VectorParams,
 )
 
@@ -150,8 +154,46 @@ def entity_point_id(entity_id: str) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
-def entity_to_point(entity: Entity, vector: list[float]) -> PointStruct:
-    """Convert an Entity to a Qdrant PointStruct."""
+# Revisions kept on each entity point. A write is recognised as landed while
+# fewer than this many writes have followed it before its read-back.
+REV_HISTORY = 16
+
+
+class WriteError(Exception):
+    """A conditional entity write that didn't confirm."""
+
+    def __init__(self, message: str, entity_id: str, domain: str):
+        super().__init__(message)
+        self.entity_id = entity_id
+        self.domain = domain
+
+
+class WriteConflict(WriteError):
+    """Another writer changed the entity since it was read; nothing was written."""
+
+    def __init__(self, entity_id: str, domain: str):
+        super().__init__(
+            f"{domain}/{entity_id} changed since it was read; re-read and retry", entity_id, domain,
+        )
+
+
+class WriteUnconfirmed(WriteError):
+    """The write may or may not have landed: too much happened before its read-back.
+
+    Never retried automatically, since replaying a write that landed applies
+    it twice. Check the entity before writing again.
+    """
+
+    def __init__(self, entity_id: str, domain: str):
+        super().__init__(
+            f"{domain}/{entity_id}: could not confirm the write landed (the entity was "
+            "deleted or rewritten many times meanwhile); check it before retrying",
+            entity_id, domain,
+        )
+
+
+def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None) -> PointStruct:
+    """Convert an Entity to a Qdrant PointStruct, stamped with revision ``rev``."""
     from kipp.merge import build_search_text
 
     payload = {
@@ -175,6 +217,13 @@ def entity_to_point(entity: Entity, vector: list[float]) -> PointStruct:
         "last_updated": entity.last_updated,
         "parent": entity.parent,
     }
+    if rev is not None:
+        payload["rev"] = rev
+        payload["revs"] = [*entity.revs, rev][-REV_HISTORY:]
+        # A write with no base revision starts a new incarnation of the point.
+        born = entity.born if entity.rev else rev
+        if born is not None:
+            payload["born"] = born
     return PointStruct(
         id=entity_point_id(entity.id),
         vector=vector,
@@ -207,6 +256,9 @@ def point_to_entity(point) -> Entity:
         facts=facts,
         last_updated=p.get("last_updated", ""),
         parent=p.get("parent"),
+        rev=p.get("rev") or "",
+        revs=list(p.get("revs") or []),
+        born=p.get("born"),
     )
 
 
@@ -235,7 +287,7 @@ def get_entity(
 
 def upsert_entity(
     client: QdrantClient, entity: Entity, vector: list[float], *, domain: str = "shared",
-) -> None:
+) -> bool:
     """Upsert an entity into the appropriate (domain, kind) collection.
 
     Low-level primitive: it trusts the entity's facts to be already valid-time
@@ -243,10 +295,71 @@ def upsert_entity(
     enforced at the public write boundaries (``memory_store`` / CLI ``store`` /
     ``import``), not here, so the default ``is_current`` view stays equal to
     "valid now" (#24).
+
+    The write is conditional on ``entity.rev``, the revision it was read at:
+    if another writer has stored the entity since, nothing is written and
+    ``WriteConflict`` is raised. On success ``entity.rev`` holds the new
+    revision, so the same object can be written again. A new entity
+    (``rev`` None) is insert-only; any other write is update-only, so a
+    write never re-creates an entity deleted since it was read.
+
+    Returns False if the entity is gone by the read-back (deleted since),
+    True otherwise.
+
+    A skipped upsert reports success, so the point is read back and the
+    outcome decided by one rule: retrying is safe exactly when what this
+    write stored is no longer there.
+
+    - Our revision is in the stored history (``revs``, the last
+      ``REV_HISTORY``, carried forward by every write), or the point's
+      ``born`` is our revision (we created it): landed, even if other
+      writers have followed it.
+    - The point is gone: deleted before or after our upsert. Treated as
+      landed, with no retry (a retry could re-create what was just
+      deleted): the result is the same as our write then the delete.
+    - The revision we wrote on top of is still in the history of the same
+      incarnation (``born``, the revision that created the point): skipped,
+      so ``WriteConflict`` and a retry from a fresh read.
+    - Anything else (a different incarnation, ``born`` erased by an older
+      KIPP, our base evicted too, or a create or first write to a
+      pre-revision entity that found the point taken): ours may have
+      landed and been carried forward, so ``WriteUnconfirmed``, which
+      nothing retries. Replaying a write that landed would apply it twice.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
-    point = entity_to_point(entity, vector)
-    client.upsert(collection_name=collection_name(domain, kind), points=[point])
+    coll = collection_name(domain, kind)
+    rev = uuid.uuid4().hex
+    point = entity_to_point(entity, vector, rev)
+    if entity.rev is None:
+        client.upsert(collection_name=coll, points=[point], update_mode=UpdateMode.INSERT_ONLY)
+    else:
+        client.upsert(
+            collection_name=coll, points=[point], update_mode=UpdateMode.UPDATE_ONLY,
+            update_filter=_revision_filter(entity.rev),
+        )
+    stored = client.retrieve(
+        collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["revs", "born"],
+    )
+    if stored:
+        payload = stored[0].payload or {}
+        history, born = payload.get("revs") or [], payload.get("born")
+        if rev not in history and born != rev:
+            # Retry only on proof we were skipped: the revision we wrote on
+            # top of is still in this incarnation's history, so ours would
+            # follow it. Anything else may hide a write that landed.
+            if entity.rev and entity.rev in history and born == point.payload.get("born"):
+                raise WriteConflict(entity.id, domain)
+            raise WriteUnconfirmed(entity.id, domain)
+    entity.rev, entity.revs, entity.born = rev, point.payload["revs"], point.payload.get("born")
+    return bool(stored)
+
+
+def _revision_filter(rev: str) -> Filter:
+    """Matches the stored point only if it is still at revision ``rev``
+    (``""``: a point stored before revisions, which has none)."""
+    if rev == "":
+        return Filter(must=[IsEmptyCondition(is_empty=PayloadField(key="rev"))])
+    return Filter(must=[FieldCondition(key="rev", match=MatchValue(value=rev))])
 
 
 def delete_entity(
@@ -379,16 +492,27 @@ def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -
     """For each of ``event_ids`` that exists in the domain's events: retired, never resolved?
 
     Retired means a capture flush replaced it (``superseded_by``); a resolved
-    event (``mark_event_extracted``) counts as handled whatever else happened.
+    event (``mark_event_extracted``) or one extraction set aside
+    (``mark_event_set_aside``) counts as handled whatever else happened.
     """
     points = client.retrieve(
         collection_name=collection_name(domain, "events"), ids=event_ids,
-        with_payload=["superseded_by", "resolved"], with_vectors=False,
+        with_payload=["superseded_by", "resolved", "set_aside"], with_vectors=False,
     )
     return {
-        str(p.id): bool((p.payload or {}).get("superseded_by")) and not (p.payload or {}).get("resolved")
+        str(p.id): bool((p.payload or {}).get("superseded_by"))
+        and not (p.payload or {}).get("resolved") and not (p.payload or {}).get("set_aside")
         for p in points
     }
+
+
+def event_settled(client: QdrantClient, event_id: str, *, domain: str = "shared") -> bool:
+    """Whether an event is out of the extraction queue (extracted, or gone)."""
+    points = client.retrieve(
+        collection_name=collection_name(domain, "events"), ids=[event_id],
+        with_payload=["extracted"], with_vectors=False,
+    )
+    return not points or bool((points[0].payload or {}).get("extracted"))
 
 
 def requeue_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> None:
@@ -506,6 +630,23 @@ def mark_event_extracted(
     client.set_payload(
         collection_name=collection_name(domain, "events"),
         payload=payload,
+        points=[event_id],
+    )
+
+
+def mark_event_set_aside(
+    client: QdrantClient, event_id: str, reason: str, *, domain: str = "shared",
+) -> None:
+    """Take an event out of the extraction queue without marking it resolved.
+
+    For an event extraction may have partly or wholly applied (``reason``:
+    ``"partial"`` or ``"unconfirmed"``): replaying it could re-assert a fact
+    superseded since, so it's left for a person to check. ``set_aside`` holds
+    the reason; the event expires with the others.
+    """
+    client.set_payload(
+        collection_name=collection_name(domain, "events"),
+        payload={"extracted": True, "set_aside": reason},
         points=[event_id],
     )
 

@@ -141,7 +141,8 @@ def test_reindex_rebuilds_vector_and_search_text_without_touching_facts(client, 
                facts=[Fact(text="use qdrant", added="2026-11-01", source="t")])
     upsert_entity(client, e, emb.embed("stale"), domain="dev")
     upsert_entity(client, d, emb.embed("stale"), domain="dev")
-    upsert_entity(client, e, emb.embed("stale"), domain="shared")
+    upsert_entity(client, Entity(id=e.id, type=e.type, facts=list(e.facts)), emb.embed("stale"),
+                  domain="shared")
     client.set_payload(collection_name("dev", "entities"), {"search_text": "old"},
                        points=[entity_point_id("project:p")])
     before = get_entity(client, "project:p", domain="dev").facts
@@ -172,9 +173,9 @@ def test_cli_reindex_all_domains(client, emb, monkeypatch):
 def test_reindex_rebuilds_from_fresh_facts_when_a_store_lands_mid_pass(client, emb, monkeypatch):
     old = Entity(id="person:a", type="person",
                  facts=[Fact(text="lives in London", added="2026-11-01", source="t")])
-    new = Entity(id="person:a", type="person",
-                 facts=[Fact(text="lives in Berlin", added="2026-11-01", source="t")])
     upsert_entity(client, old, emb.embed("stale"), domain="dev")
+    new = get_entity(client, "person:a", domain="dev")  # the store reads, then writes mid-pass
+    new.facts = [Fact(text="lives in Berlin", added="2026-11-01", source="t")]
 
     real_update = client.update_vectors
     calls = []

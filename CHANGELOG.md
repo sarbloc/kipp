@@ -7,6 +7,17 @@ All notable changes to KIPP are recorded here. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Concurrent writes no longer lose facts. Two processes updating one entity
+  at once (two MCP servers, or a store during `kipp expire`) used to leave
+  only the later write. Entity writes are now conditional on a per-entity
+  revision, and a write that loses the race re-reads and re-applies its
+  change. `kipp split-apply` and `memory_move` retry too; `kipp repair`
+  stops rather than overwrite (re-run it). Extraction sets aside an event
+  it may have partly applied (`set_aside_events` in its summary) rather than
+  replay it, and marks each event extracted as soon as it lands.
+  A write also no longer re-creates an entity deleted since it was read.
+  Requires Qdrant server 1.17+ and `qdrant-client>=1.20`. Existing entities
+  need no migration.
 - The test suite runs from the sdist (#89): it now ships `tests/conftest.py`,
   the test fixtures and `contrib/eval.example.jsonl`, and the LongMemEval
   harness tests skip when `bench/` is absent.

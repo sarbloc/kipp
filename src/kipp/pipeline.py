@@ -9,9 +9,8 @@ re-introduced the burn-all bug (issue #14). One code path, one behaviour.
 
 Events are processed in batches so that:
   - progress is visible on bulk runs (an optional per-batch callback), and
-  - partial work survives a kill — each batch upserts its matched entities and
-    marks ONLY that batch's matched events extracted before the next batch
-    starts (issue #12).
+  - partial work survives a kill — each matched event is marked extracted as
+    soon as its writes land (issue #12), so a kill replays at most one event.
 
 The entity index is embedded once for the whole run (``build_entity_index``),
 not per batch: this is what removes the ``O(events × sentences × entities)``
@@ -22,12 +21,17 @@ cost over the run.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from kipp.client import (
+    WriteConflict,
+    WriteUnconfirmed,
+    event_settled,
     get_unextracted_events,
     mark_event_extracted,
+    mark_event_set_aside,
     scroll_entities,
 )
 from kipp.extract import (
@@ -35,9 +39,11 @@ from kipp.extract import (
     build_entity_index,
     extract_events_with_index,
 )
-from kipp.facts import write_entity
+from kipp.facts import update_entity_outcome
 from kipp.merge import merge
-from kipp.models import Fact
+from kipp.models import Entity, Fact
+
+log = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 200
 
@@ -53,6 +59,7 @@ def _empty_summary() -> dict[str, Any]:
         "unmatched": 0,
         "matched_events": 0,
         "unmatched_samples": [],
+        "set_aside_events": [],
     }
 
 
@@ -109,6 +116,7 @@ def run_extraction(
     total_matched = 0
     total_unmatched = 0
     matched_event_ids: set[str] = set()
+    set_aside: list[dict[str, str]] = []
     unmatched_samples: list[str] = []
     total_batches = (len(events) + batch_size - 1) // batch_size
 
@@ -119,25 +127,47 @@ def run_extraction(
             match_untagged=match_untagged,
         )
 
-        # Enrich matched entities. merge() mutates the (shared) entity object in
-        # the index, so repeated matches across batches accumulate correctly.
-        for sentence, entity in result.matched:
-            merged = merge(
-                entity, [Fact(text=sentence, added=today, source="extract")],
-                embedder, now=now,
-            )
-            write_entity(client, merged, embedder, domain=domain)
+        # Enrich matched entities, one write per (event, entity): a tagged
+        # event lands whole or not at all. Each merge starts from a fresh read
+        # so a concurrent store isn't overwritten; the index's copy is
+        # refreshed with the result, so its embeddings carry over.
+        writes: dict[str, dict[str, tuple[Entity, list[str]]]] = {}
+        for (sentence, entity), event_id in zip(result.matched, result.matched_events):
+            writes.setdefault(event_id, {}).setdefault(entity.id, (entity, []))[1].append(sentence)
 
-        # Mark extracted ONLY events that enriched an entity, per batch, so a
-        # kill mid-run preserves completed batches. Fully-unmatched events stay
-        # unextracted as new-entity candidates.
-        for event_id in result.matched_event_ids:
-            mark_event_extracted(client, event_id, domain=domain)
+        enriched: set[str] = set()
+        for event_id, targets in writes.items():
+            if event_settled(client, event_id, domain=domain):
+                continue  # another run settled it since this one fetched it
+            outcomes = [
+                _apply(client, embedder, event_id, entity, sentences,
+                       domain=domain, now=now, today=today)
+                for entity, sentences in targets.values()
+            ]
+            if "settled" in outcomes:
+                log.info("extract: event %s settled by another run meanwhile", event_id)
+                continue
+            # Each event is settled as soon as it's done, so a kill replays
+            # at most the event in flight.
+            if all(o == "landed" for o in outcomes):
+                mark_event_extracted(client, event_id, domain=domain)
+                enriched.add(event_id)
+            elif "landed" not in outcomes and "unconfirmed" not in outcomes:
+                # Provably nothing applied (lost the race, or the entity was
+                # deleted since the run started): pending for the next run.
+                log.warning("extract: event %s left pending", event_id)
+            else:
+                # Partly applied, or may have landed. Replaying it could
+                # re-assert a fact superseded since: set aside for a person.
+                reason = "unconfirmed" if "unconfirmed" in outcomes else "partial"
+                log.warning("extract: event %s set aside (%s), check it", event_id, reason)
+                mark_event_set_aside(client, event_id, reason, domain=domain)
+                set_aside.append({"event": event_id, "reason": reason})
 
         total_events += result.events_processed
         total_matched += len(result.matched)
         total_unmatched += len(result.unmatched)
-        matched_event_ids |= result.matched_event_ids
+        matched_event_ids |= enriched
         for s in result.unmatched:
             if len(unmatched_samples) >= 10:
                 break
@@ -149,7 +179,7 @@ def run_extraction(
                     "batch": batch_no,
                     "total_batches": total_batches,
                     "events_in_batch": result.events_processed,
-                    "matched_in_batch": len(result.matched_event_ids),
+                    "matched_in_batch": len(enriched),
                     "cumulative_events": total_events,
                     "total_events": len(events),
                 }
@@ -161,4 +191,56 @@ def run_extraction(
         "unmatched": total_unmatched,
         "matched_events": len(matched_event_ids),
         "unmatched_samples": unmatched_samples,
+        "set_aside_events": set_aside,
     }
+
+
+def _apply(
+    client, embedder, event_id: str, entity: Entity, sentences: list[str], *,
+    domain: str, now: datetime, today: str,
+) -> str:
+    """Merge one event's sentences into ``entity``.
+
+    Returns landed, skipped, unconfirmed, or settled (another run settled the
+    event while this one was retrying a conflict: applying it would double it).
+    """
+    attempts = {"n": 0, "settled": False}
+
+    def change(fresh: Entity) -> Entity | None:
+        attempts["n"] += 1
+        if attempts["n"] > 1 and event_settled(client, event_id, domain=domain):
+            attempts["settled"] = True
+            return None
+        _reuse_embeddings(fresh, entity)
+        new = [Fact(text=s, added=today, source="extract") for s in sentences]
+        return merge(fresh, new, embedder, now=now)
+
+    try:
+        merged, sent = update_entity_outcome(
+            client, embedder, entity.id, change, domain=domain, now=now,
+        )
+    except WriteConflict as exc:
+        log.warning("extract: %s", exc)
+        return "skipped"
+    except WriteUnconfirmed as exc:
+        log.warning("extract: %s", exc)
+        return "unconfirmed"
+    if attempts["settled"]:
+        return "settled"
+    if merged is None:
+        # Deleted while being written: it may have landed first, and a replay
+        # after a re-create would bring back what the delete removed.
+        if sent:
+            log.warning("extract: %s/%s deleted while writing to it", domain, entity.id)
+            return "unconfirmed"
+        return "skipped"  # deleted since the run started; not resurrected
+    entity.facts = merged.facts
+    return "landed"
+
+
+def _reuse_embeddings(fresh: Entity, cached: Entity) -> None:
+    """Give ``fresh``'s facts the embeddings ``cached`` already holds for the same text."""
+    known = {f.text: f.embedding for f in cached.facts if f.embedding is not None}
+    for f in fresh.facts:
+        if f.embedding is None:
+            f.embedding = known.get(f.text)

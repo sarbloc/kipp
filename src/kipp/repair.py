@@ -20,8 +20,9 @@ from typing import Protocol
 
 from qdrant_client import QdrantClient
 
-from kipp.facts import write_entity
+from kipp.client import WriteConflict
 from kipp.extract import parse_lead_tag
+from kipp.facts import write_entity
 from kipp.merge import drop_expired, find_duplicate, longer_lifetime
 from kipp.models import Entity, Fact
 
@@ -105,6 +106,11 @@ def apply_repair(
     moves the leftover copy again and it dedups on landing. Known limitation:
     that recovery re-adds the copy's hit_count (scoring only — no fact is
     lost). Restore the pre-repair snapshot if exact counts matter.
+
+    Entities are written at the revision ``entities`` were read at, so a
+    store since then raises ``WriteConflict`` instead of being overwritten.
+    The ordering above means a conflict, like a crash, can leave a duplicate
+    but never a loss; re-plan and re-run.
     """
     by_id = {e.id: e for e in entities}
     leaving = {id(m.fact) for m in plan.moves}
@@ -120,16 +126,26 @@ def apply_repair(
         _land(target, replace(move.fact, text=move.body, embedding=None), embedder, now)
         targets[target.id] = target
 
-    def write(entity: Entity) -> None:
+    def write(entity: Entity) -> bool:
         entity.last_updated = now.isoformat()
-        write_entity(client, entity, embedder, domain=domain, now=now)
+        return write_entity(client, entity, embedder, domain=domain, now=now)
 
     for target in targets.values():
-        write(replace(target, facts=target.facts + outgoing.get(target.id, [])))
-    touched = {**targets, **{eid: by_id[eid] for eid in outgoing}}
-    for entity in touched.values():
+        staged = replace(target, facts=target.facts + outgoing.get(target.id, []))
+        if not write(staged):
+            # Deleted since the plan: its incoming facts must stay on their sources.
+            raise WriteConflict(target.id, domain)
+        # The final write follows our staged one.
+        target.rev, target.revs, target.born = staged.rev, staged.revs, staged.born
+    # Targets before sources: a source loses its outgoing facts only once
+    # every target holds them.
+    for target in targets.values():
+        if not write(target):
+            raise WriteConflict(target.id, domain)
+    sources = [by_id[eid] for eid in outgoing if eid not in targets]
+    for entity in sources:
         write(entity)
-    return len(touched)
+    return len(targets) + len(sources)
 
 
 def _land(target: Entity, fact: Fact, embedder: EmbedderLike, now: datetime) -> None:

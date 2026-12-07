@@ -115,6 +115,7 @@ class TestMemoryExtractBurnFix:
             "unmatched": 0,
             "matched_events": 0,
             "unmatched_samples": [],
+            "set_aside_events": [],
         }
 
 

@@ -14,7 +14,8 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import PointVectors
 
 from kipp.client import collection_name, point_to_entity, scroll_entities
-from kipp.facts import prune_orphan_fact_points, sync_fact_points, write_entity
+from kipp.facts import prune_orphan_fact_points, sync_fact_points, update_entity
+from kipp.models import Entity
 from kipp.merge import MAX_FACTS, build_search_text, build_vector_text, compact, drop_expired
 
 
@@ -57,13 +58,20 @@ def expire_facts(
 
     Returns the number of entities rewritten.
     """
-    updated = 0
-    for entity in scroll_entities(client, domain=domain):
+    def change(entity: Entity) -> Entity | None:
         before = len(entity.facts)
         entity.facts = drop_expired(entity.facts, now)
-        if len(entity.facts) < before:
-            entity.last_updated = now.isoformat()
-            write_entity(client, entity, embedder, domain=domain, now=now)
+        if len(entity.facts) == before:
+            return None
+        entity.last_updated = now.isoformat()
+        return entity
+
+    updated = 0
+    for entity in scroll_entities(client, domain=domain):
+        if len(drop_expired(entity.facts, now)) == len(entity.facts):
+            continue
+        # Re-read inside update_entity: a store since the scroll must survive.
+        if update_entity(client, embedder, entity.id, change, domain=domain, now=now) is not None:
             updated += 1
     return updated
 
@@ -79,13 +87,17 @@ def compact_domain(
 
     Returns the number of entities compacted.
     """
+    def change(entity: Entity) -> Entity | None:
+        if len(entity.facts) <= max_facts:
+            return None
+        return compact(entity, max_facts=max_facts, now=now)
+
     compacted = 0
     for entity in scroll_entities(client, domain=domain):
         if len(entity.facts) <= max_facts:
             continue
-        entity = compact(entity, max_facts=max_facts, now=now)
-        write_entity(client, entity, embedder, domain=domain, now=now)
-        compacted += 1
+        if update_entity(client, embedder, entity.id, change, domain=domain, now=now) is not None:
+            compacted += 1
     return compacted
 
 
