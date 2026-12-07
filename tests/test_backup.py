@@ -369,7 +369,8 @@ def test_restore_failure_names_the_rollback(restore_cli, monkeypatch):
     result = run(STAMP, "--apply", "--collection", "entities", "--collection", "facts")
     assert result.exit_code != 0
     assert "Already restored: entities" in result.output
-    assert "To roll back: kipp restore 20261201T090000Z" in result.output
+    assert any(line.strip().startswith("kipp restore 20261201T090000Z")
+               and line.strip().endswith("--no-safety-backup") for line in result.output.splitlines())
 
 
 @pytest.mark.parametrize("selection, noted", [
@@ -391,8 +392,10 @@ def test_restore_rollback_names_collections_it_created(restore_cli, monkeypatch,
     monkeypatch.setattr(cli, "_snapshot_http", lambda c: http_with_uploads(client, refuse={"facts"}))
     result = run(STAMP, "--apply", "--collection", "entities", "--collection", "facts")
     assert result.exit_code != 0
-    assert (f"To roll back: kipp restore 20261201T090000Z --dest {tmp_path} --collection facts "
-            "--apply --no-safety-backup; then delete entities, which didn't exist before the restore.") in " ".join(result.output.split())
+    lines = [line.strip() for line in result.output.splitlines()]
+    assert (f"kipp restore 20261201T090000Z --dest {tmp_path} --collection facts "
+            "--apply --no-safety-backup") in lines  # a line of its own: copies cleanly
+    assert "then delete these, which didn't exist before the restore: entities" in lines
 
 
 def test_a_failed_count_still_reports_the_upload_as_done(tmp_path):
@@ -527,3 +530,42 @@ def test_upload_urls_encode_the_collection_name(tmp_path):
         lambda r: seen.append(r.url.raw_path) or httpx.Response(200, json={"result": True})))
     _upload(RestoreClient({}, points={}), http, Backup(tmp_path, "", {"a-b": {"sha256": "0"}}), "a-b")
     assert seen[0].startswith(b"/collections/a-b/snapshots/upload")
+
+
+def test_an_uncertain_upload_is_left_for_the_recovery_to_read(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+    inner = http_with_uploads(client)
+
+    def saved_then_gateway(request):
+        inner._transport.handle_request(request)  # Qdrant saved it and is recovering...
+        return httpx.Response(504)  # ...but the proxy gave up waiting
+
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(saved_then_gateway))
+    with pytest.raises(RestoreError, match="may still be recovering"):
+        restore_all(client, http, backup, ["entities"])
+    assert client.server_copies == {("entities", f"kipp-restore-{STAMP}-entities.snapshot")}
+
+
+def test_an_interrupt_while_counting_still_reports_the_restore(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    client.count = interrupted
+    with pytest.raises(RestoreError, match="Already restored: entities") as info:
+        restore_all(client, http_with_uploads(client), backup, ["entities"])
+    assert info.value.restored == ["entities"]
+
+
+def test_identifiers_with_a_trailing_newline_are_refused(tmp_path):
+    from kipp.backup import unsafe_names
+
+    _make_backup(tmp_path)
+    with pytest.raises(ValueError):
+        load_backup(tmp_path, STAMP + "\n")
+    assert unsafe_names(["entities\n", "entities"]) == ["entities\n"]

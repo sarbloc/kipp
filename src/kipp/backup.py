@@ -152,7 +152,7 @@ def prune(dest: Path, keep: int) -> list[Path]:
     is a day old, so a concurrent run's in-flight directory is never touched.
     """
     removed: list[Path] = []
-    complete = sorted(p for p in dest.iterdir() if p.is_dir() and STAMP_RE.match(p.name))
+    complete = sorted(p for p in dest.iterdir() if p.is_dir() and STAMP_RE.fullmatch(p.name))
     for old in complete[:-keep]:
         shutil.rmtree(old)
         removed.append(old)
@@ -161,7 +161,7 @@ def prune(dest: Path, keep: int) -> list[Path]:
         if (
             p.is_dir()
             and p.name.startswith(PARTIAL_PREFIX)
-            and STAMP_RE.match(p.name[len(PARTIAL_PREFIX):])
+            and STAMP_RE.fullmatch(p.name[len(PARTIAL_PREFIX):])
             and p.stat().st_mtime < cutoff  # never a run still in flight
         ):
             shutil.rmtree(p)
@@ -180,7 +180,7 @@ class Backup:
 
 def load_backup(dest: Path, stamp: str) -> Backup:
     """The backup ``dest/<stamp>/``. Only complete backups have a stamp name."""
-    if not STAMP_RE.match(stamp):
+    if not STAMP_RE.fullmatch(stamp):
         raise ValueError(f"not a backup stamp: {stamp!r} (expected like 20261207T044500Z)")
     path = dest / stamp
     manifest = path / "manifest.json"
@@ -192,7 +192,7 @@ def load_backup(dest: Path, stamp: str) -> Backup:
 
 def unsafe_names(names: list[str]) -> list[str]:
     """Names restore won't act on: they could reach another collection or file."""
-    return [n for n in names if not COLLECTION_RE.match(n)]
+    return [n for n in names if not COLLECTION_RE.fullmatch(n)]
 
 
 def verify_files(backup: Backup, names: list[str]) -> None:
@@ -260,6 +260,8 @@ def restore_all(
         replaced.append(name)  # before counting: a failed count doesn't undo the upload
         try:
             counts[name] = client.count(name, exact=True).count
+        except KeyboardInterrupt as exc:
+            raise RestoreError(name, replaced, "interrupted while counting") from exc
         except Exception as exc:
             raise RestoreError(name, replaced, exc) from exc
     return counts
@@ -278,7 +280,7 @@ def _upload_name(backup: Backup, name: str) -> str:
 
 def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: str) -> None:
     upload = _upload_name(backup, name)
-    failed = True
+    outcome = "uncertain"  # until Qdrant answers for itself
     try:
         with (backup.path / f"{name}.snapshot").open("rb") as fh:
             resp = http.post(
@@ -290,10 +292,14 @@ def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: st
         if resp.status_code in _GATEWAY:
             raise UploadUncertain(f"HTTP {resp.status_code} from a gateway: {resp.text[:300]}")
         if not resp.is_success:  # a redirect isn't followed, so nothing was restored
+            outcome = "refused"
             raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
-        failed = False
+        outcome = "done"
     finally:
-        _drop_upload(client, name, upload, failed=failed)
+        # An uncertain outcome leaves the upload alone: a recovery still
+        # running reads it. RestoreError says to delete it afterwards.
+        if outcome != "uncertain":
+            _drop_upload(client, name, upload, failed=outcome == "refused")
 
 
 def _drop_upload(client: SnapshotClient, name: str, upload: str, *, failed: bool) -> None:

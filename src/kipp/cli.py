@@ -985,7 +985,7 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
     with _snapshot_http(client) as http:
         if no_safety_backup:
             click.echo("No safety backup (--no-safety-backup).")
-            rollback = f"restore again from {stamp} or another backup."
+            rollback = f"restore again from {stamp} or another backup."  # no safety backup to name
         else:
             safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
             click.echo(f"Safety backup of every collection: {safety.path}")
@@ -993,14 +993,15 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
         try:
             counts = restore_all(client, http, backup, names)
         except RestoreError as exc:
-            raise click.ClickException(f"{exc} To roll back: {rollback}") from exc
+            raise click.ClickException(f"{exc}\nTo roll back: {rollback}") from exc
     off = [n for n in names if counts[n] != backup.collections[n]["points"]]
     for name in names:
         click.echo(f"  {name:20s} restored, {counts[name]} points")
     if off:
         raise click.ClickException(
             f"point counts differ from the backup for {', '.join(off)}: something wrote "
-            f"during the restore. Stop KIPP writers and restore again, or roll back: {rollback}"
+            f"during the restore. Stop KIPP writers and restore again, or roll back.\n"
+            f"To roll back: {rollback}"
         )
     click.echo(f"Restored {len(names)} collection(s) from {stamp}.")
 
@@ -1016,18 +1017,22 @@ def _live_count_text(client, name: str, missing: list[str]) -> str:
 
 
 def _rollback_hint(safety: str, dest: Path, names: list[str], missing: list[str]) -> str:
-    """The command that puts back what a restore replaced, from its safety backup."""
+    """How to put back what a restore replaced, from its safety backup.
+
+    Each command sits on a line of its own, so it copies without punctuation.
+    """
     existed = [n for n in names if n not in missing]
-    parts = []
+    lines = []
     if existed:
         args = ["kipp", "restore", safety, "--dest", str(dest)]
         for name in existed:
             args += ["--collection", name]
         # No second safety backup: every state is already in one of the two backups.
-        parts.append(shlex.join([*args, "--apply", "--no-safety-backup"]))
+        lines += ["run", "    " + shlex.join([*args, "--apply", "--no-safety-backup"])]
     if missing:
-        parts.append(f"delete {', '.join(missing)}, which didn't exist before the restore")
-    return "; then ".join(parts) + "."
+        lines.append(f"{'then ' if existed else ''}delete these, which didn't exist before the "
+                     f"restore: {', '.join(missing)}")
+    return "\n".join(lines)
 
 
 def _index_notes(names: list[str]) -> list[str]:
