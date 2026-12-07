@@ -264,3 +264,22 @@ def test_an_event_whose_entity_was_deleted_mid_run_stays_pending(client, embedde
     summary = run_extraction(client, embedder, now=NOW)
     assert summary["matched_events"] == 0
     assert [e["text"] for e in get_unextracted_events(client)] == [text]
+
+
+def test_an_event_partly_written_before_its_entity_went_stays_pending(client, embedder, monkeypatch):
+    from kipp.client import get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds. Plays chess."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    real, reads = facts_mod.get_entity, {"n": 0}
+
+    def deleted_after_first_write(client_, eid, **kw):
+        reads["n"] += 1
+        if reads["n"] == 2:  # the second sentence's read: deleted after the first landed
+            delete_entity(client_, eid, **kw)
+        return real(client_, eid, **kw)
+
+    monkeypatch.setattr(facts_mod, "get_entity", deleted_after_first_write)
+    run_extraction(client, embedder, now=NOW)
+    assert [e["text"] for e in get_unextracted_events(client)] == [text]

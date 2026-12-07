@@ -123,6 +123,7 @@ def run_extraction(
         # concurrent store isn't overwritten; the index's copy is refreshed
         # with the result, so its embeddings carry over to later matches.
         enriched: set[str] = set()
+        skipped: set[str] = set()
         for (sentence, entity), event_id in zip(result.matched, result.matched_events):
             def change(fresh: Entity, entity: Entity = entity, sentence: str = sentence) -> Entity:
                 _reuse_embeddings(fresh, entity)
@@ -135,6 +136,12 @@ def run_extraction(
             if merged is not None:  # None: deleted since the run started; not resurrected
                 entity.facts = merged.facts
                 enriched.add(event_id)
+            else:
+                skipped.add(event_id)
+        # An event with any sentence skipped stays pending as a whole: a
+        # re-run after the entity is recreated lands the rest (merge dedups
+        # the sentences that did land).
+        enriched -= skipped
 
         # Mark extracted ONLY events that enriched an entity, per batch, so a
         # kill mid-run preserves completed batches. Fully-unmatched events stay
