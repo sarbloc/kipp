@@ -161,3 +161,212 @@ def test_prune_keeps_everything_when_under_limit(tmp_path):
         (tmp_path / stamp).mkdir()
     assert prune(tmp_path, keep=14) == []
     assert len(list(Path(tmp_path).iterdir())) == 2
+
+
+# ── restore ──────────────────────────────────────────────
+
+from kipp.backup import RestoreError, load_backup, restore_all, verify_files  # noqa: E402
+
+BLOBS = {"entities": b"E" * 10, "facts": b"F" * 4, "events": b"V" * 6}
+
+
+class RestoreClient(FakeClient):
+    """A FakeClient that also takes snapshot uploads (via ``http_with_uploads``)."""
+
+    def __init__(self, blobs, points=None):
+        super().__init__(blobs)
+        self.points = dict(points or {n: 1 for n in blobs})
+        self.uploads: list[tuple[str, str, dict]] = []  # (collection, filename, params)
+        self.server_copies: set[tuple[str, str]] = set()
+        self.after_upload: dict[str, int] = {}  # points a collection holds once restored
+
+    def count(self, collection_name, exact=True):
+        return SimpleNamespace(count=self.points[collection_name])
+
+    def collection_exists(self, collection_name):
+        return collection_name in self.points
+
+    def list_snapshots(self, collection_name):
+        return [SimpleNamespace(name=s) for c, s in self.server_copies if c == collection_name]
+
+    def delete_snapshot(self, collection_name, snapshot_name, wait=True):
+        self.server_copies.discard((collection_name, snapshot_name))
+        super().delete_snapshot(collection_name, snapshot_name, wait)
+
+
+def http_with_uploads(client: RestoreClient, refuse: set[str] = frozenset()) -> httpx.Client:
+    def handler(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.split("/")
+        collection = parts[2]
+        if request.method == "GET":  # a backup's download
+            return httpx.Response(200, content=client.blobs[collection])
+        body = request.read()
+        filename = body.split(b'filename="')[1].split(b'"')[0].decode()
+        client.uploads.append((collection, filename, dict(request.url.params)))
+        client.server_copies.add((collection, filename))
+        if collection in refuse:
+            return httpx.Response(400, json={"status": {"error": "Checksum mismatch"}})
+        client.points[collection] = client.after_upload.get(collection, 1)
+        return httpx.Response(200, json={"result": True})
+
+    return httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(handler))
+
+
+def _make_backup(tmp_path, blobs=BLOBS) -> Path:
+    client = RestoreClient(blobs)
+    backup_all(client, http_with_uploads(client), tmp_path, NOW)
+    return tmp_path / STAMP
+
+
+def test_load_backup_reads_the_manifest(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    assert backup.path == tmp_path / STAMP
+    assert set(backup.collections) == set(BLOBS)
+
+
+@pytest.mark.parametrize("stamp, error", [
+    ("latest", ValueError), (f"{PARTIAL_PREFIX}{STAMP}", ValueError), ("20200101T000000Z", FileNotFoundError),
+])
+def test_load_backup_refuses_anything_but_a_complete_backup(tmp_path, stamp, error):
+    _make_backup(tmp_path)
+    with pytest.raises(error):
+        load_backup(tmp_path, stamp)
+
+
+@pytest.mark.parametrize("damage, message", [
+    (lambda p: p.write_bytes(b"X" * 10), "sha256"),
+    (lambda p: p.write_bytes(b"E"), "bytes"),
+    (lambda p: p.unlink(), "missing"),
+])
+def test_verify_files_catches_a_damaged_snapshot(tmp_path, damage, message):
+    path = _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    verify_files(backup, ["entities", "facts"])
+    damage(path / "entities.snapshot")
+    with pytest.raises(RuntimeError, match=message):
+        verify_files(backup, ["entities"])
+    verify_files(backup, ["facts"])  # only the named files are checked
+
+
+def test_restore_uploads_each_snapshot_with_its_checksum_and_cleans_up(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS, points={"entities": 99, "facts": 99})
+    client.after_upload = {"entities": 7, "facts": 3}
+
+    counts = restore_all(client, http_with_uploads(client), backup, ["entities", "facts"])
+
+    assert counts == {"entities": 7, "facts": 3}
+    assert [(c, p["priority"], p["checksum"], p["wait"]) for c, _, p in client.uploads] == [
+        ("entities", "snapshot", backup.collections["entities"]["sha256"], "true"),
+        ("facts", "snapshot", backup.collections["facts"]["sha256"], "true"),
+    ]
+    assert not client.server_copies  # the copy each upload leaves is deleted
+
+
+def test_restore_stops_at_a_refused_upload_and_says_what_was_done(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+
+    with pytest.raises(RestoreError, match="Already restored: entities") as info:
+        restore_all(client, http_with_uploads(client, refuse={"facts"}), backup,
+                    ["entities", "facts", "events"])
+
+    assert info.value.restored == ["entities"]
+    assert [c for c, _, _ in client.uploads] == ["entities", "facts"]  # events never touched
+    assert not client.server_copies
+
+
+def test_backup_with_keep_none_prunes_nothing(tmp_path):
+    for stamp in ("20261101T000000Z", "20261102T000000Z"):
+        (tmp_path / stamp).mkdir()
+    client = FakeClient({"entities": b"E"})
+    result = backup_all(client, http_for(client), tmp_path, NOW, keep=None)
+    assert result.pruned == []
+    assert len(list(tmp_path.iterdir())) == 3
+
+
+# ── kipp restore (CLI) ───────────────────────────────────
+
+@pytest.fixture
+def restore_cli(tmp_path, monkeypatch):
+    import kipp.cli as cli
+
+    _make_backup(tmp_path)
+    client = RestoreClient(BLOBS, points={"entities": 5, "facts": 5, "events": 5})
+    client.after_upload = {"entities": 1, "facts": 1, "events": 1}  # what the manifest records
+    monkeypatch.setattr(cli, "get_client", lambda **kw: client)
+    monkeypatch.setattr(cli, "_snapshot_http", lambda c: http_with_uploads(client))
+    monkeypatch.setattr(cli, "datetime", SimpleNamespace(now=lambda tz=None: datetime(2026, 12, 1, 9, 0, 0)))
+
+    def run(*args):
+        from click.testing import CliRunner
+        return CliRunner().invoke(cli.main, ["restore", *args, "--dest", str(tmp_path)])
+
+    return client, run
+
+
+def test_restore_dry_run_changes_nothing(restore_cli, tmp_path):
+    client, run = restore_cli
+    result = run(STAMP)
+    assert result.exit_code == 0, result.output
+    assert "files verified" in result.output and "Dry run" in result.output
+    assert "1 points in backup, 5 now" in result.output
+    assert client.uploads == [] and client.live == set()
+    assert sorted(p.name for p in tmp_path.iterdir()) == [STAMP]  # no safety backup
+
+
+def test_restore_apply_takes_a_safety_backup_first(restore_cli, tmp_path):
+    client, run = restore_cli
+    result = run(STAMP, "--apply")
+    assert result.exit_code == 0, result.output
+    safety = tmp_path / "20261201T090000Z"
+    assert (safety / "manifest.json").is_file()
+    # Safety backup holds the pre-restore state; restore came after it.
+    assert json.loads((safety / "manifest.json").read_text())["collections"]["entities"]["points"] == 5
+    assert sorted(c for c, _, _ in client.uploads) == sorted(BLOBS)
+    assert "Restored 3 collection(s)" in result.output
+
+
+def test_restore_refuses_a_damaged_backup_before_touching_anything(restore_cli, tmp_path):
+    client, run = restore_cli
+    (tmp_path / STAMP / "facts.snapshot").write_bytes(b"X" * 4)
+    result = run(STAMP, "--apply")
+    assert result.exit_code != 0 and "failed verification, nothing changed" in result.output
+    assert client.uploads == [] and sorted(p.name for p in tmp_path.iterdir()) == [STAMP]
+
+
+def test_restore_rejects_an_unknown_collection(restore_cli):
+    client, run = restore_cli
+    result = run(STAMP, "--collection", "nope")
+    assert result.exit_code != 0 and "not in backup" in result.output
+
+
+def test_restore_reports_a_point_count_mismatch_with_a_rollback(restore_cli):
+    client, run = restore_cli
+    client.after_upload["events"] = 2
+    result = run(STAMP, "--apply")
+    assert result.exit_code != 0
+    assert "point counts differ from the backup for events" in result.output
+    assert "kipp restore 20261201T090000Z" in result.output
+
+
+def test_restore_failure_names_the_rollback(restore_cli, monkeypatch):
+    import kipp.cli as cli
+
+    client, run = restore_cli
+    monkeypatch.setattr(cli, "_snapshot_http", lambda c: http_with_uploads(client, refuse={"facts"}))
+    result = run(STAMP, "--apply", "--collection", "entities", "--collection", "facts")
+    assert result.exit_code != 0
+    assert "Already restored: entities" in result.output
+    assert "To roll back: kipp restore 20261201T090000Z" in result.output
+
+
+def test_restoring_entities_alone_notes_the_stale_fact_index(restore_cli):
+    client, run = restore_cli
+    result = run(STAMP, "--collection", "entities")
+    assert "kipp reindex --domain shared" in result.output
+    result = run(STAMP, "--collection", "entities", "--collection", "facts")
+    assert "reindex" not in result.output

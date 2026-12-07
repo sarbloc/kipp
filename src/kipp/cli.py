@@ -9,9 +9,17 @@ import click
 import httpx
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from kipp.backup import DEFAULT_KEEP, backup_all
+from kipp.backup import (
+    DEFAULT_KEEP,
+    RestoreError,
+    backup_all,
+    load_backup,
+    restore_all,
+    verify_files,
+)
 from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
+    COLLECTION_KINDS,
     DOMAINS,
     collection_name,
     collection_stats,
@@ -884,27 +892,107 @@ def mcp():
 BACKUP_TIMEOUT = 600  # seconds, for snapshot create + download
 
 
-@main.command(name="backup")
-@click.option(
+_backup_dest = click.option(
     "--dest", type=click.Path(file_okay=False, path_type=Path),
     default=Path.home() / "backups" / "qdrant", show_default=True,
     help="Directory holding one subdirectory per backup",
 )
+
+
+def _snapshot_http(client) -> httpx.Client:
+    """An HTTP client for snapshot transfers, on the server ``client`` resolved."""
+    _, api_key = qdrant_connection()
+    headers = {"api-key": api_key} if api_key else {}
+    # client.http.client.host is the endpoint qdrant-client resolved (default
+    # port filled in), so transfers hit the same server.
+    return httpx.Client(base_url=client.http.client.host, headers=headers, timeout=BACKUP_TIMEOUT)
+
+
+@main.command(name="backup")
+@_backup_dest
 @click.option("--keep", default=DEFAULT_KEEP, show_default=True, help="Complete backups to retain")
 def backup_cmd(dest: Path, keep: int):
     """Snapshot every Qdrant collection to DEST/<stamp>/ (verified, pruned)."""
     # Snapshot creation of a large collection can outlast the 5s default.
     client = get_client(timeout=BACKUP_TIMEOUT)
-    _, api_key = qdrant_connection()
-    headers = {"api-key": api_key} if api_key else {}
-    # client.http.client.host is the endpoint qdrant-client resolved (default
-    # port filled in), so downloads hit the same server snapshots were made on.
-    with httpx.Client(base_url=client.http.client.host, headers=headers, timeout=BACKUP_TIMEOUT) as http:
+    with _snapshot_http(client) as http:
         result = backup_all(client, http, dest, datetime.now(timezone.utc), keep=keep)
     for name, entry in result.collections.items():
         click.echo(f"  {name:20s} {entry['points']:6d} points  {entry['bytes'] / 1e6:7.1f} MB")
     click.echo(f"Backed up {len(result.collections)} collections to {result.path}"
                f" ({len(result.pruned)} old backups pruned).")
+
+
+@main.command(name="restore")
+@click.argument("stamp")
+@_backup_dest
+@click.option("--collection", "collections", multiple=True,
+              help="Restore only this collection (repeatable). Default: all in the backup")
+@click.option("--apply", is_flag=True,
+              help="Replace the collections. Without it, only checks the backup and shows the plan")
+def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: bool):
+    """Restore collections from the backup DEST/STAMP/ (dry run unless --apply).
+
+    Checks every snapshot file against the backup's manifest first. With
+    --apply, takes a fresh backup of everything (to roll back to), replaces
+    each collection, and checks its point count against the manifest. Stop
+    every KIPP writer (MCP servers, timers) first.
+    """
+    try:
+        backup = load_backup(dest, stamp)
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    names = list(dict.fromkeys(collections)) or sorted(backup.collections)
+    unknown = [n for n in names if n not in backup.collections]
+    if unknown:
+        raise click.ClickException(
+            f"not in backup {stamp}: {', '.join(unknown)} (it has: {', '.join(sorted(backup.collections))})"
+        )
+    try:
+        verify_files(backup, names)
+    except RuntimeError as exc:
+        raise click.ClickException(f"backup {stamp} failed verification, nothing changed: {exc}") from exc
+
+    client = get_client(timeout=BACKUP_TIMEOUT)
+    click.echo(f"Backup {stamp} ({backup.created or 'no date'}), files verified:")
+    for name in names:
+        now_count = client.count(name, exact=True).count if client.collection_exists(name) else None
+        now_text = "missing" if now_count is None else f"{now_count} now"
+        click.echo(f"  {name:20s} {backup.collections[name]['points']:6d} points in backup, {now_text}")
+    for note in _index_notes(names):
+        click.echo(f"Note: {note}")
+    if not apply:
+        click.echo("Dry run: nothing changed. Re-run with --apply to replace these collections.")
+        return
+
+    with _snapshot_http(client) as http:
+        safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
+        click.echo(f"Safety backup of every collection: {safety.path}")
+        rollback = f"kipp restore {safety.path.name} --dest {dest} --apply"
+        try:
+            counts = restore_all(client, http, backup, names)
+        except RestoreError as exc:
+            raise click.ClickException(f"{exc} To roll back: {rollback}") from exc
+    off = [n for n in names if counts[n] != backup.collections[n]["points"]]
+    for name in names:
+        click.echo(f"  {name:20s} restored, {counts[name]} points")
+    if off:
+        raise click.ClickException(
+            f"point counts differ from the backup for {', '.join(off)}: something wrote "
+            f"during the restore. Stop KIPP writers and restore again, or roll back: {rollback}"
+        )
+    click.echo(f"Restored {len(names)} collection(s) from {stamp}.")
+
+
+def _index_notes(names: list[str]) -> list[str]:
+    """Entities or decisions restored without their domain's fact index leave it stale."""
+    notes = []
+    for domain in DOMAINS:
+        records = [collection_name(domain, k) for k in COLLECTION_KINDS if k in ("entities", "decisions")]
+        if any(n in names for n in records) and collection_name(domain, "facts") not in names:
+            notes.append(f"{domain}'s fact index isn't being restored with it; "
+                         f"run `kipp reindex --domain {domain}` afterwards.")
+    return notes
 
 
 if __name__ == "__main__":

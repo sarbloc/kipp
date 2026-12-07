@@ -14,15 +14,17 @@ collection's exact point count and sha256 at backup time.
 Same disk as the data: this covers a bad migration, a buggy repair or an
 accidental delete — not drive failure.
 
-Restore one collection (replaces it; Qdrant reads the file from the upload):
-    curl -X POST "$QDRANT_URL/collections/<name>/snapshots/upload?priority=snapshot" \\
-         -H "api-key: $QDRANT_API_KEY" -F snapshot=@<dest>/<stamp>/<name>.snapshot
+``kipp restore`` puts collections back from a backup: ``load_backup`` and
+``verify_files`` check it against its manifest, ``restore_all`` uploads each
+snapshot (Qdrant replaces the collection, or creates it) and counts the
+points it ends up with.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -34,11 +36,14 @@ from typing import Protocol
 
 import httpx
 
+log = logging.getLogger(__name__)
+
 STAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
 PARTIAL_PREFIX = ".partial-"
 DEFAULT_KEEP = 7  # ~150 MB each; a week of nightly rollback
 CHUNK = 1 << 20
 STALE_PARTIAL_SECONDS = 24 * 3600
+UPLOAD_PREFIX = "kipp-restore-"  # name of the server-side copy an upload leaves
 
 
 class SnapshotClient(Protocol):
@@ -48,6 +53,8 @@ class SnapshotClient(Protocol):
     def count(self, collection_name: str, exact: bool = True): ...
     def create_snapshot(self, collection_name: str, wait: bool = True): ...
     def delete_snapshot(self, collection_name: str, snapshot_name: str, wait: bool = True): ...
+    def collection_exists(self, collection_name: str) -> bool: ...
+    def list_snapshots(self, collection_name: str): ...
 
 
 @dataclass
@@ -62,15 +69,17 @@ def backup_all(
     http: httpx.Client,
     dest: Path,
     now: datetime,
-    keep: int = DEFAULT_KEEP,
+    keep: int | None = DEFAULT_KEEP,
 ) -> BackupResult:
     """Snapshot every collection into ``dest/<stamp>/``, then prune to ``keep``.
 
-    ``http`` must target the same Qdrant as ``client`` (base_url + api-key
-    header); snapshots are downloaded through it because qdrant-client's
-    generated download call decodes the binary body as text.
+    ``keep=None`` prunes nothing (restore's safety backup must not delete
+    the backup being restored). ``http`` must target the same Qdrant as
+    ``client`` (base_url + api-key header); snapshots are downloaded through
+    it because qdrant-client's generated download call decodes the binary
+    body as text.
     """
-    if keep < 1:
+    if keep is not None and keep < 1:
         raise ValueError(f"keep must be >= 1, got {keep}")
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
     final = dest / stamp
@@ -104,7 +113,8 @@ def backup_all(
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
         raise
-    result.pruned = prune(dest, keep)
+    if keep is not None:
+        result.pruned = prune(dest, keep)
     return result
 
 
@@ -153,3 +163,97 @@ def prune(dest: Path, keep: int) -> list[Path]:
             shutil.rmtree(p)
             removed.append(p)
     return removed
+
+
+@dataclass
+class Backup:
+    """A complete backup directory and its manifest."""
+
+    path: Path
+    created: str
+    collections: dict[str, dict]  # name -> {"points", "bytes", "sha256"}
+
+
+def load_backup(dest: Path, stamp: str) -> Backup:
+    """The backup ``dest/<stamp>/``. Only complete backups have a stamp name."""
+    if not STAMP_RE.match(stamp):
+        raise ValueError(f"not a backup stamp: {stamp!r} (expected like 20261207T044500Z)")
+    path = dest / stamp
+    manifest = path / "manifest.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"no backup at {path}")
+    data = json.loads(manifest.read_text())
+    return Backup(path, data.get("created", ""), data["collections"])
+
+
+def verify_files(backup: Backup, names: list[str]) -> None:
+    """Check each named snapshot file's size and sha256 against the manifest."""
+    for name in names:
+        entry = backup.collections[name]
+        path = backup.path / f"{name}.snapshot"
+        if not path.is_file():
+            raise RuntimeError(f"{name}: {path} is missing")
+        size = path.stat().st_size
+        if size != entry["bytes"]:
+            raise RuntimeError(f"{name}: {path} is {size} bytes, the manifest says {entry['bytes']}")
+        sha = hashlib.sha256()
+        with path.open("rb") as fh:
+            while chunk := fh.read(CHUNK):
+                sha.update(chunk)
+        if sha.hexdigest() != entry["sha256"]:
+            raise RuntimeError(f"{name}: {path} does not match its sha256 in the manifest")
+
+
+class RestoreError(RuntimeError):
+    """A restore stopped part-way; ``restored`` lists what was replaced before it."""
+
+    def __init__(self, name: str, restored: list[str], cause: Exception):
+        done = ", ".join(restored) if restored else "none"
+        super().__init__(f"restoring {name} failed: {cause}. Already restored: {done}.")
+        self.name, self.restored = name, restored
+
+
+def restore_all(
+    client: SnapshotClient, http: httpx.Client, backup: Backup, names: list[str],
+) -> dict[str, int]:
+    """Replace each named collection with its snapshot; returns its point count after.
+
+    Stops at the first failure with ``RestoreError``. Qdrant checks each
+    upload against the manifest's sha256 and leaves the collection untouched
+    on a mismatch.
+    """
+    counts: dict[str, int] = {}
+    for name in names:
+        try:
+            _upload(client, http, backup, name)
+            counts[name] = client.count(name, exact=True).count
+        except Exception as exc:
+            raise RestoreError(name, list(counts), exc) from exc
+    return counts
+
+
+def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: str) -> None:
+    upload = f"{UPLOAD_PREFIX}{backup.path.name}-{name}.snapshot"
+    try:
+        with (backup.path / f"{name}.snapshot").open("rb") as fh:
+            resp = http.post(
+                f"/collections/{name}/snapshots/upload",
+                params={"priority": "snapshot", "checksum": backup.collections[name]["sha256"],
+                        "wait": "true"},
+                files={"snapshot": (upload, fh, "application/octet-stream")},
+            )
+        if resp.is_error:
+            raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
+    finally:
+        _drop_upload(client, name, upload)
+
+
+def _drop_upload(client: SnapshotClient, name: str, upload: str) -> None:
+    """Delete the server-side copy an upload leaves (not on the data volume)."""
+    try:
+        if client.collection_exists(name) and any(
+            s.name == upload for s in client.list_snapshots(name)
+        ):
+            client.delete_snapshot(name, upload, wait=True)
+    except Exception as exc:  # cleanup only; never mask the upload's outcome
+        log.warning("restore: could not delete the uploaded snapshot %s of %s: %s", upload, name, exc)
