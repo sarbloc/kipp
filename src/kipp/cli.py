@@ -174,6 +174,8 @@ def store(
         )
     except WriteError as exc:
         raise click.ClickException(str(exc))
+    if merged is None:
+        raise click.ClickException(f"{full_id} was deleted while storing; store again to re-create it")
 
     click.echo(f"Stored: {full_id} ({current_fact_count(merged)} current facts)")
     if supersedes:
@@ -829,7 +831,7 @@ def import_cmd(file: str, domain: str):
             return merge(existing, [replace(f) for f in entity.facts], embedder, now=now)
 
         try:
-            update_entity(
+            written = update_entity(
                 client, embedder, entity.id, change, domain=d,
                 create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
             )
@@ -840,6 +842,8 @@ def import_cmd(file: str, domain: str):
             )
         except WriteError as exc:
             raise click.ClickException(f"{exc} (import stopped; re-run it to finish)")
+        if written is None:
+            click.echo(f"Skipped {d}/{entity.id}: deleted while importing it.", err=True)
 
     counts = Counter(d for d, _ in selected)
     summary = ", ".join(f"{d}: {counts[d]}" for d in DOMAINS if counts[d])

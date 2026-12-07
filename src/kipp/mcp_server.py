@@ -185,6 +185,8 @@ def memory_store(
         client, embedder, full_id, change, domain=domain,
         create=lambda: Entity(id=full_id, type=entity_type),
     )
+    if merged is None:
+        raise ValueError(f"{full_id} was deleted while storing this fact; store it again to re-create it")
 
     result: dict[str, Any] = {"id": full_id, "facts": current_fact_count(merged), "domain": domain}
     if supersedes:

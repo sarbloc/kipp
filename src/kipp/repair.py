@@ -137,10 +137,15 @@ def apply_repair(
             raise WriteConflict(target.id, domain)
         # The final write follows our staged one.
         target.rev, target.revs, target.born = staged.rev, staged.revs, staged.born
-    touched = {**targets, **{eid: by_id[eid] for eid in outgoing}}
-    for entity in touched.values():
+    # Targets before sources: a source loses its outgoing facts only once
+    # every target holds them.
+    for target in targets.values():
+        if not write(target):
+            raise WriteConflict(target.id, domain)
+    sources = [by_id[eid] for eid in outgoing if eid not in targets]
+    for entity in sources:
         write(entity)
-    return len(touched)
+    return len(targets) + len(sources)
 
 
 def _land(target: Entity, fact: Fact, embedder: EmbedderLike, now: datetime) -> None:

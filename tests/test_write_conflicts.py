@@ -334,7 +334,8 @@ def test_a_write_buried_past_the_history_is_unconfirmed_not_replayed(client, emb
 def test_a_store_whose_entity_is_deleted_before_its_read_back_stays_deleted(client, embedder, monkeypatch):
     mcp_server.memory_store("person", "alice", "Lives in London.")
     _after_first_entity_upsert(client, monkeypatch, lambda: delete_entity(client, "person:alice"))
-    mcp_server.memory_store("person", "alice", "Mine.")  # no retry, so no re-create
+    with pytest.raises(ValueError, match="deleted while storing"):  # no retry, so no re-create
+        mcp_server.memory_store("person", "alice", "Mine.")
     assert get_entity(client, "person:alice") is None
 
 
@@ -434,3 +435,41 @@ def test_repair_stops_before_stripping_facts_bound_for_a_deleted_target(client, 
     with pytest.raises(WriteConflict):
         apply_repair(client, embedder, "shared", entities, plan, NOW)
     assert "[person:bob] Plays chess." in _texts(client)
+
+
+def test_an_entity_deleted_between_read_and_write_is_not_re_created(client, embedder, monkeypatch):
+    from kipp.client import get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    real, state = facts_mod.get_entity, {"n": 0}
+
+    def delete_after_read(client_, eid, **kw):
+        entity = real(client_, eid, **kw)
+        state["n"] += 1
+        if state["n"] == 1:  # update_entity's read; the delete lands before its write
+            delete_entity(client_, eid, **kw)
+        return entity
+
+    monkeypatch.setattr(facts_mod, "get_entity", delete_after_read)
+    run_extraction(client, embedder, now=NOW)
+    assert get_entity(client, "person:alice") is None
+    assert [e["text"] for e in get_unextracted_events(client)] == [text]
+
+
+def test_memory_store_reports_a_delete_under_its_write(client, embedder, monkeypatch):
+    mcp_server.memory_store("person", "alice", "Lives in London.")
+    real, state = facts_mod.get_entity, {"n": 0}
+
+    def delete_after_read(client_, eid, **kw):
+        entity = real(client_, eid, **kw)
+        state["n"] += 1
+        if state["n"] == 1:
+            delete_entity(client_, eid, **kw)
+        return entity
+
+    monkeypatch.setattr(facts_mod, "get_entity", delete_after_read)
+    with pytest.raises(ValueError, match="deleted while storing"):
+        mcp_server.memory_store("person", "alice", "Mine.")
+    assert get_entity(client, "person:alice") is None

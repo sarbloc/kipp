@@ -179,7 +179,8 @@ def update_entity(
     and returns the entity to write, or None to write nothing. It runs again
     on every retry, so it must work from what it's given, not from state kept
     between calls. Returns the written entity, or None when nothing was
-    written (no entity and no ``create``, or ``change`` declined).
+    written (no entity and no ``create``, or ``change`` declined) or the
+    entity was deleted while it was being written.
 
     Raises ``WriteConflict`` if other writers win every round.
     """
@@ -193,7 +194,11 @@ def update_entity(
         if entity is None:
             return None
         try:
-            write_entity(client, entity, embedder, domain=domain, now=now)
+            if not write_entity(client, entity, embedder, domain=domain, now=now):
+                # Deleted under us. Our write may have landed first, so a retry
+                # (or create) could bring back what the delete removed.
+                log.info("%s/%s was deleted while writing it; not re-created", domain, entity_id)
+                return None
             return entity
         except WriteConflict:
             log.info("write conflict on %s/%s; retrying from a fresh read", domain, entity_id)
