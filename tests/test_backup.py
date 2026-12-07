@@ -406,14 +406,61 @@ def test_a_failed_count_still_reports_the_upload_as_done(tmp_path):
     assert info.value.restored == ["entities"]
 
 
-def test_load_backup_refuses_collection_names_that_could_reach_another(tmp_path):
-    path = _make_backup(tmp_path)
+def _add_odd_collection(path):
     manifest = json.loads((path / "manifest.json").read_text())
     manifest["collections"]["%65ntities"] = manifest["collections"]["entities"]
     (path / "manifest.json").chmod(0o600)
     (path / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_restore_never_acts_on_a_name_that_could_reach_another_collection(tmp_path):
+    path = _make_backup(tmp_path)
+    _add_odd_collection(path)
+    backup = load_backup(tmp_path, STAMP)  # loads: an odd name elsewhere in it is fine
+    client = RestoreClient(BLOBS)
     with pytest.raises(ValueError, match="%65ntities"):
-        load_backup(tmp_path, STAMP)
+        restore_all(client, http_with_uploads(client), backup, ["%65ntities"])
+    assert client.uploads == []
+
+
+def test_the_cli_refuses_odd_names_but_restores_the_rest(restore_cli, tmp_path):
+    client, run = restore_cli
+    _add_odd_collection(tmp_path / STAMP)
+    result = run(STAMP)
+    assert result.exit_code != 0 and "%65ntities" in result.output
+    result = run(STAMP, "--collection", "entities", "--apply")
+    assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize("status, uncertain", [(504, True), (502, True), (307, False), (400, False)])
+def test_restore_outcome_by_upload_status(tmp_path, status, uncertain):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(
+        lambda r: httpx.Response(status, headers={"location": "http://elsewhere/"})))
+    with pytest.raises(RestoreError) as info:
+        restore_all(client, http, backup, ["entities"])
+    assert info.value.uncertain is uncertain
+    assert info.value.restored == []
+
+
+def test_an_interrupted_restore_says_what_it_did(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+    inner = http_with_uploads(client)
+
+    def handler(request):
+        if "/facts/" in request.url.path:
+            raise KeyboardInterrupt
+        return inner._transport.handle_request(request)
+
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(handler))
+    with pytest.raises(RestoreError, match="interrupted. Already restored: entities") as info:
+        restore_all(client, http, backup, ["entities", "facts"])
+    assert info.value.uncertain
+    assert f"kipp-restore-{STAMP}-facts.snapshot" in str(info.value)
 
 
 def test_restore_refuses_to_write_through_an_alias(restore_cli):

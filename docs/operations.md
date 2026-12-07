@@ -283,12 +283,12 @@ If a step fails, or a count differs, KIPP says which collections were already
 restored and prints the command that rolls back to the fresh backup. That
 command passes `--no-safety-backup`, since every state is already in one of
 the two backups, and a damaged collection can't be snapshotted anyway. If an
-upload's response was lost (a timeout), Qdrant may still be recovering that
-collection; wait for its log to show the recovery finished before rolling
-back.
+upload's outcome is unknown (a timeout, a gateway error, or Ctrl-C), Qdrant
+may still be recovering that collection: wait for its log to show the
+recovery finished before rolling back.
 
-Restore refuses a name that's an alias on the server, and a manifest naming
-anything but plain collection names.
+Restore refuses a name that's an alias on the server, and only acts on
+collection names made of letters, digits, `_` and `-`.
 
 Stop every KIPP writer first: the MCP servers (agent sessions) and the timers.
 A write that lands during a restore is lost, or makes a count differ.

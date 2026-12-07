@@ -15,6 +15,7 @@ from kipp.backup import (
     RestoreError,
     backup_all,
     load_backup,
+    unsafe_names,
     restore_all,
     verify_files,
 )
@@ -951,6 +952,12 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
     if unknown:
         raise click.ClickException(
             f"not in backup {stamp}: {', '.join(unknown)} (it has: {', '.join(sorted(backup.collections))})"
+        )
+    bad = unsafe_names(names)
+    if bad:
+        raise click.ClickException(
+            f"restore won't act on {', '.join(map(repr, bad))}: only letters, digits, _ and - are "
+            f"safe in a collection name. Pick the others with --collection."
         )
     try:
         verify_files(backup, names)

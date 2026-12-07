@@ -187,10 +187,12 @@ def load_backup(dest: Path, stamp: str) -> Backup:
     if not manifest.is_file():
         raise FileNotFoundError(f"no backup at {path}")
     data = json.loads(manifest.read_text())
-    bad = [n for n in data["collections"] if not COLLECTION_RE.match(n)]
-    if bad:
-        raise ValueError(f"{manifest} names collections restore won't touch: {', '.join(map(repr, bad))}")
     return Backup(path, data.get("created", ""), data["collections"])
+
+
+def unsafe_names(names: list[str]) -> list[str]:
+    """Names restore won't act on: they could reach another collection or file."""
+    return [n for n in names if not COLLECTION_RE.match(n)]
 
 
 def verify_files(backup: Backup, names: list[str]) -> None:
@@ -218,12 +220,15 @@ class RestoreError(RuntimeError):
     connection), so Qdrant may still be recovering ``name``.
     """
 
-    def __init__(self, name: str, restored: list[str], cause: Exception, *, uncertain: bool = False):
+    def __init__(self, name: str, restored: list[str], cause: object, *,
+                 uncertain: bool = False, upload: str = ""):
         done = ", ".join(restored) if restored else "none"
         message = f"restoring {name} failed: {cause}. Already restored: {done}."
         if uncertain:
             message += (f" Qdrant may still be recovering {name}: wait until its log shows the "
-                        f"recovery finished (or failed) before doing anything else to it.")
+                        f"recovery finished (or failed) before doing anything else to it, then "
+                        f"delete its leftover upload {upload} if it's listed "
+                        f"(GET /collections/{name}/snapshots).")
         super().__init__(message)
         self.name, self.restored, self.uncertain = name, restored, uncertain
 
@@ -237,13 +242,19 @@ def restore_all(
     upload against the manifest's sha256 and leaves the collection untouched
     on a mismatch.
     """
+    bad = unsafe_names(names)
+    if bad:
+        raise ValueError(f"restore won't act on these collection names: {', '.join(map(repr, bad))}")
     counts: dict[str, int] = {}
     replaced: list[str] = []
     for name in names:
+        upload = _upload_name(backup, name)
         try:
             _upload(client, http, backup, name)
-        except httpx.TransportError as exc:
-            raise RestoreError(name, replaced, exc, uncertain=True) from exc
+        except (httpx.TransportError, UploadUncertain) as exc:
+            raise RestoreError(name, replaced, exc, uncertain=True, upload=upload) from exc
+        except KeyboardInterrupt as exc:
+            raise RestoreError(name, replaced, "interrupted", uncertain=True, upload=upload) from exc
         except Exception as exc:
             raise RestoreError(name, replaced, exc) from exc
         replaced.append(name)  # before counting: a failed count doesn't undo the upload
@@ -254,8 +265,19 @@ def restore_all(
     return counts
 
 
+class UploadUncertain(RuntimeError):
+    """A proxy answered for Qdrant (502/503/504): the recovery may still be running."""
+
+
+_GATEWAY = {502, 503, 504}
+
+
+def _upload_name(backup: Backup, name: str) -> str:
+    return f"{UPLOAD_PREFIX}{backup.path.name}-{name}.snapshot"
+
+
 def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: str) -> None:
-    upload = f"{UPLOAD_PREFIX}{backup.path.name}-{name}.snapshot"
+    upload = _upload_name(backup, name)
     failed = True
     try:
         with (backup.path / f"{name}.snapshot").open("rb") as fh:
@@ -265,7 +287,9 @@ def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: st
                         "wait": "true"},
                 files={"snapshot": (upload, fh, "application/octet-stream")},
             )
-        if resp.is_error:
+        if resp.status_code in _GATEWAY:
+            raise UploadUncertain(f"HTTP {resp.status_code} from a gateway: {resp.text[:300]}")
+        if not resp.is_success:  # a redirect isn't followed, so nothing was restored
             raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
         failed = False
     finally:
