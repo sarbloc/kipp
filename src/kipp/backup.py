@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +40,9 @@ import httpx
 log = logging.getLogger(__name__)
 
 STAMP_RE = re.compile(r"^\d{8}T\d{6}Z$")
+# Names restore will act on: KIPP's own are lowercase words and underscores.
+# Anything else (a "%", "/" or "..") could reach a different collection or file.
+COLLECTION_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 PARTIAL_PREFIX = ".partial-"
 DEFAULT_KEEP = 7  # ~150 MB each; a week of nightly rollback
 CHUNK = 1 << 20
@@ -183,6 +187,9 @@ def load_backup(dest: Path, stamp: str) -> Backup:
     if not manifest.is_file():
         raise FileNotFoundError(f"no backup at {path}")
     data = json.loads(manifest.read_text())
+    bad = [n for n in data["collections"] if not COLLECTION_RE.match(n)]
+    if bad:
+        raise ValueError(f"{manifest} names collections restore won't touch: {', '.join(map(repr, bad))}")
     return Backup(path, data.get("created", ""), data["collections"])
 
 
@@ -205,12 +212,20 @@ def verify_files(backup: Backup, names: list[str]) -> None:
 
 
 class RestoreError(RuntimeError):
-    """A restore stopped part-way; ``restored`` lists what was replaced before it."""
+    """A restore stopped part-way; ``restored`` lists what was replaced before it.
 
-    def __init__(self, name: str, restored: list[str], cause: Exception):
+    ``uncertain``: the upload's response was lost (timeout, dropped
+    connection), so Qdrant may still be recovering ``name``.
+    """
+
+    def __init__(self, name: str, restored: list[str], cause: Exception, *, uncertain: bool = False):
         done = ", ".join(restored) if restored else "none"
-        super().__init__(f"restoring {name} failed: {cause}. Already restored: {done}.")
-        self.name, self.restored = name, restored
+        message = f"restoring {name} failed: {cause}. Already restored: {done}."
+        if uncertain:
+            message += (f" Qdrant may still be recovering {name}: wait until its log shows the "
+                        f"recovery finished (or failed) before doing anything else to it.")
+        super().__init__(message)
+        self.name, self.restored, self.uncertain = name, restored, uncertain
 
 
 def restore_all(
@@ -227,7 +242,12 @@ def restore_all(
     for name in names:
         try:
             _upload(client, http, backup, name)
-            replaced.append(name)  # before counting: a failed count doesn't undo the upload
+        except httpx.TransportError as exc:
+            raise RestoreError(name, replaced, exc, uncertain=True) from exc
+        except Exception as exc:
+            raise RestoreError(name, replaced, exc) from exc
+        replaced.append(name)  # before counting: a failed count doesn't undo the upload
+        try:
             counts[name] = client.count(name, exact=True).count
         except Exception as exc:
             raise RestoreError(name, replaced, exc) from exc
@@ -236,26 +256,32 @@ def restore_all(
 
 def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: str) -> None:
     upload = f"{UPLOAD_PREFIX}{backup.path.name}-{name}.snapshot"
+    failed = True
     try:
         with (backup.path / f"{name}.snapshot").open("rb") as fh:
             resp = http.post(
-                f"/collections/{name}/snapshots/upload",
+                f"/collections/{urllib.parse.quote(name, safe='')}/snapshots/upload",
                 params={"priority": "snapshot", "checksum": backup.collections[name]["sha256"],
                         "wait": "true"},
                 files={"snapshot": (upload, fh, "application/octet-stream")},
             )
         if resp.is_error:
             raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
+        failed = False
     finally:
-        _drop_upload(client, name, upload)
+        _drop_upload(client, name, upload, failed=failed)
 
 
-def _drop_upload(client: SnapshotClient, name: str, upload: str) -> None:
+def _drop_upload(client: SnapshotClient, name: str, upload: str, *, failed: bool) -> None:
     """Delete the server-side copy an upload leaves (not on the data volume)."""
+    leftover = f"Qdrant's snapshots/{name}/{upload}"
     try:
-        if client.collection_exists(name) and any(
-            s.name == upload for s in client.list_snapshots(name)
-        ):
+        if not client.collection_exists(name):
+            if failed:  # Qdrant saves the upload before creating the collection from it
+                log.warning("restore: %s didn't get created; delete %s if it's there "
+                            "(the API can't reach it without the collection)", name, leftover)
+            return
+        if any(s.name == upload for s in client.list_snapshots(name)):
             client.delete_snapshot(name, upload, wait=True)
     except Exception as exc:  # cleanup only; never mask the upload's outcome
-        log.warning("restore: could not delete the uploaded snapshot %s of %s: %s", upload, name, exc)
+        log.warning("restore: could not delete %s: %s", leftover, exc)

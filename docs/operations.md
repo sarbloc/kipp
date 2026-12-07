@@ -280,7 +280,15 @@ With `--apply`:
 3. It checks each collection's point count against the manifest.
 
 If a step fails, or a count differs, KIPP says which collections were already
-restored and prints the command that rolls back to the fresh backup.
+restored and prints the command that rolls back to the fresh backup. That
+command passes `--no-safety-backup`, since every state is already in one of
+the two backups, and a damaged collection can't be snapshotted anyway. If an
+upload's response was lost (a timeout), Qdrant may still be recovering that
+collection; wait for its log to show the recovery finished before rolling
+back.
+
+Restore refuses a name that's an alias on the server, and a manifest naming
+anything but plain collection names.
 
 Stop every KIPP writer first: the MCP servers (agent sessions) and the timers.
 A write that lands during a restore is lost, or makes a count differ.

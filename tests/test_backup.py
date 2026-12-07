@@ -175,7 +175,7 @@ class RestoreClient(FakeClient):
 
     def __init__(self, blobs, points=None):
         super().__init__(blobs)
-        self.points = dict(points or {n: 1 for n in blobs})
+        self.points = dict(points if points is not None else {n: 1 for n in blobs})
         self.uploads: list[tuple[str, str, dict]] = []  # (collection, filename, params)
         self.server_copies: set[tuple[str, str]] = set()
         self.after_upload: dict[str, int] = {}  # points a collection holds once restored
@@ -188,6 +188,11 @@ class RestoreClient(FakeClient):
 
     def get_collections(self):
         return SimpleNamespace(collections=[SimpleNamespace(name=n) for n in self.points])
+
+    aliases: tuple[str, ...] = ()
+
+    def get_aliases(self):
+        return SimpleNamespace(aliases=[SimpleNamespace(alias_name=a) for a in self.aliases])
 
     def list_snapshots(self, collection_name):
         return [SimpleNamespace(name=s) for c, s in self.server_copies if c == collection_name]
@@ -387,7 +392,7 @@ def test_restore_rollback_names_collections_it_created(restore_cli, monkeypatch,
     result = run(STAMP, "--apply", "--collection", "entities", "--collection", "facts")
     assert result.exit_code != 0
     assert (f"To roll back: kipp restore 20261201T090000Z --dest {tmp_path} --collection facts "
-            "--apply; then delete entities, which didn't exist before the restore.") in " ".join(result.output.split())
+            "--apply --no-safety-backup; then delete entities, which didn't exist before the restore.") in " ".join(result.output.split())
 
 
 def test_a_failed_count_still_reports_the_upload_as_done(tmp_path):
@@ -399,3 +404,79 @@ def test_a_failed_count_still_reports_the_upload_as_done(tmp_path):
     with pytest.raises(RestoreError, match="Already restored: entities") as info:
         restore_all(client, http_with_uploads(client), backup, ["entities", "facts"])
     assert info.value.restored == ["entities"]
+
+
+def test_load_backup_refuses_collection_names_that_could_reach_another(tmp_path):
+    path = _make_backup(tmp_path)
+    manifest = json.loads((path / "manifest.json").read_text())
+    manifest["collections"]["%65ntities"] = manifest["collections"]["entities"]
+    (path / "manifest.json").chmod(0o600)
+    (path / "manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="%65ntities"):
+        load_backup(tmp_path, STAMP)
+
+
+def test_restore_refuses_to_write_through_an_alias(restore_cli):
+    client, run = restore_cli
+    client.aliases = ("entities",)
+    result = run(STAMP, "--apply")
+    assert result.exit_code != 0 and "aliases" in result.output
+    assert client.uploads == []
+
+
+def test_restore_plans_around_an_unreadable_collection(restore_cli):
+    client, run = restore_cli
+    real = client.count
+
+    def broken(collection_name, exact=True):
+        if collection_name == "facts":
+            raise RuntimeError("No active replica")
+        return real(collection_name, exact)
+
+    client.count = broken
+    result = run(STAMP, "--collection", "facts")
+    assert result.exit_code == 0, result.output
+    assert "unreadable now" in result.output
+
+
+def test_restore_without_a_safety_backup(restore_cli, tmp_path):
+    client, run = restore_cli
+    result = run(STAMP, "--apply", "--no-safety-backup")
+    assert result.exit_code == 0, result.output
+    assert sorted(p.name for p in tmp_path.iterdir()) == [STAMP]
+    assert len(client.uploads) == 3
+
+
+def test_a_lost_upload_response_is_reported_as_maybe_still_running(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+
+    def timeout(request):
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(timeout))
+    with pytest.raises(RestoreError, match="may still be recovering entities") as info:
+        restore_all(client, http, backup, ["entities"])
+    assert info.value.uncertain
+
+
+def test_a_failed_upload_to_a_missing_collection_warns_of_a_leftover(tmp_path, caplog):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS, points={})  # nothing exists yet
+    with pytest.raises(RestoreError):
+        restore_all(client, http_with_uploads(client, refuse={"entities"}), backup, ["entities"])
+    assert "snapshots/entities/kipp-restore-" in caplog.text
+
+
+def test_upload_urls_encode_the_collection_name(tmp_path):
+    from kipp.backup import Backup, _upload
+
+    seen = []
+    snap = tmp_path / "a-b.snapshot"
+    snap.write_bytes(b"x")
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(
+        lambda r: seen.append(r.url.raw_path) or httpx.Response(200, json={"result": True})))
+    _upload(RestoreClient({}, points={}), http, Backup(tmp_path, "", {"a-b": {"sha256": "0"}}), "a-b")
+    assert seen[0].startswith(b"/collections/a-b/snapshots/upload")

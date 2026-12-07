@@ -931,7 +931,10 @@ def backup_cmd(dest: Path, keep: int):
               help="Restore only this collection (repeatable). Default: all in the backup")
 @click.option("--apply", is_flag=True,
               help="Replace the collections. Without it, only checks the backup and shows the plan")
-def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: bool):
+@click.option("--no-safety-backup", is_flag=True,
+              help="Skip the safety backup: for rolling back from one a failed restore just took")
+def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: bool,
+                no_safety_backup: bool):
     """Restore collections from the backup DEST/STAMP/ (dry run unless --apply).
 
     Checks every snapshot file against the backup's manifest first. With
@@ -955,11 +958,17 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
         raise click.ClickException(f"backup {stamp} failed verification, nothing changed: {exc}") from exc
 
     client = get_client(timeout=BACKUP_TIMEOUT)
+    aliases = sorted({a.alias_name for a in client.get_aliases().aliases} & set(names))
+    if aliases:
+        raise click.ClickException(
+            f"{', '.join(aliases)} are aliases on this server, not collections; "
+            f"restore won't write through an alias"
+        )
     click.echo(f"Backup {stamp} ({backup.created or 'no date'}), files verified:")
     missing = [n for n in names if not client.collection_exists(n)]
     for name in names:
-        now_text = "missing" if name in missing else f"{client.count(name, exact=True).count} now"
-        click.echo(f"  {name:20s} {backup.collections[name]['points']:6d} points in backup, {now_text}")
+        click.echo(f"  {name:20s} {backup.collections[name]['points']:6d} points in backup, "
+                   f"{_live_count_text(client, name, missing)}")
     for note in _index_notes(names):
         click.echo(f"Note: {note}")
     if not apply:
@@ -967,9 +976,13 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
         return
 
     with _snapshot_http(client) as http:
-        safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
-        click.echo(f"Safety backup of every collection: {safety.path}")
-        rollback = _rollback_hint(safety.path.name, dest, names, missing)
+        if no_safety_backup:
+            click.echo("No safety backup (--no-safety-backup).")
+            rollback = f"restore again from {stamp} or another backup."
+        else:
+            safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
+            click.echo(f"Safety backup of every collection: {safety.path}")
+            rollback = _rollback_hint(safety.path.name, dest, names, missing)
         try:
             counts = restore_all(client, http, backup, names)
         except RestoreError as exc:
@@ -985,6 +998,16 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
     click.echo(f"Restored {len(names)} collection(s) from {stamp}.")
 
 
+def _live_count_text(client, name: str, missing: list[str]) -> str:
+    if name in missing:
+        return "missing"
+    try:
+        return f"{client.count(name, exact=True).count} now"
+    except Exception as exc:  # a damaged collection mustn't block restoring it
+        click.echo(f"Warning: could not count {name}: {exc}", err=True)
+        return "unreadable now"
+
+
 def _rollback_hint(safety: str, dest: Path, names: list[str], missing: list[str]) -> str:
     """The command that puts back what a restore replaced, from its safety backup."""
     existed = [n for n in names if n not in missing]
@@ -993,7 +1016,8 @@ def _rollback_hint(safety: str, dest: Path, names: list[str], missing: list[str]
         args = ["kipp", "restore", safety, "--dest", str(dest)]
         for name in existed:
             args += ["--collection", name]
-        parts.append(shlex.join([*args, "--apply"]))
+        # No second safety backup: every state is already in one of the two backups.
+        parts.append(shlex.join([*args, "--apply", "--no-safety-backup"]))
     if missing:
         parts.append(f"delete {', '.join(missing)}, which didn't exist before the restore")
     return "; then ".join(parts) + "."
@@ -1006,8 +1030,9 @@ def _index_notes(names: list[str]) -> list[str]:
         group = [collection_name(domain, k) for k in COLLECTION_KINDS if k != "events"]
         touched = [n for n in group if n in names]
         if touched and len(touched) < len(group):
-            notes.append(f"restoring only {', '.join(touched)} of {domain}'s {', '.join(group)} "
-                         f"leaves its fact index out of step; run `kipp reindex --domain {domain}` "
+            left = [n for n in group if n not in touched]
+            notes.append(f"restoring {', '.join(touched)} without {', '.join(left)} leaves "
+                         f"{domain}'s fact index out of step; run `kipp reindex --domain {domain}` "
                          f"afterwards.")
     return notes
 
