@@ -8,6 +8,9 @@ import numpy as np
 import pytest
 
 SCRIPT = Path(__file__).parent.parent / "bench" / "longmemeval" / "run_retrieval.py"
+if not SCRIPT.exists():
+    # The sdist ships tests/ but not bench/ (issue #89).
+    pytest.skip("bench/ not present (running from the sdist)", allow_module_level=True)
 _spec = importlib.util.spec_from_file_location("run_retrieval", SCRIPT)
 rr = importlib.util.module_from_spec(_spec)
 # dataclasses look their module up in sys.modules.
