@@ -23,7 +23,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "qdrant-client>=1.17,<2",  # update_filter + update_mode (conditional writes)
+    "qdrant-client>=1.20,<2",  # update_filter + update_mode; local mode handles deleted ids from 1.20
     "sentence-transformers>=3.0",
     "click>=8.0",
     "httpx>=0.25",  # direct use in backup.py (snapshot download); also transitive via qdrant-client

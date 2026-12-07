@@ -14,7 +14,7 @@ All notable changes to KIPP are recorded here. The format follows
   change. `kipp split-apply` and `memory_move` retry too; `kipp repair`
   stops rather than overwrite (re-run it).
   A write also no longer re-creates an entity deleted since it was read.
-  Requires Qdrant server 1.17+ and `qdrant-client>=1.17`. Existing entities
+  Requires Qdrant server 1.17+ and `qdrant-client>=1.20`. Existing entities
   need no migration.
 - The test suite runs from the sdist (#89): it now ships `tests/conftest.py`,
   the test fixtures and `contrib/eval.example.jsonl`, and the LongMemEval
