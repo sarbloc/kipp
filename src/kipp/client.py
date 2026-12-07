@@ -220,6 +220,10 @@ def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None)
     if rev is not None:
         payload["rev"] = rev
         payload["revs"] = [*entity.revs, rev][-REV_HISTORY:]
+        # A write with no base revision starts a new incarnation of the point.
+        born = entity.born if entity.rev else rev
+        if born is not None:
+            payload["born"] = born
     return PointStruct(
         id=entity_point_id(entity.id),
         vector=vector,
@@ -254,6 +258,7 @@ def point_to_entity(point) -> Entity:
         parent=p.get("parent"),
         rev=p.get("rev") or "",
         revs=list(p.get("revs") or []),
+        born=p.get("born"),
     )
 
 
@@ -296,14 +301,22 @@ def upsert_entity(
     ``WriteConflict`` is raised. On success ``entity.rev`` holds the new
     revision, so the same object can be written again.
 
-    A skipped upsert reports success, so the point is read back. Another
-    writer may already have followed ours, so the write counts as landed if
-    its revision is anywhere in the stored history (``revs``, carried forward
-    by every write), not only if it is the latest. Otherwise a landed write
-    would be retried and applied twice. When the history can't tell (the
-    point was deleted, or recreated, or so many writes followed that both
-    our revision and the one we wrote on top of were evicted),
-    ``WriteUnconfirmed`` is raised instead, which nothing retries.
+    A skipped upsert reports success, so the point is read back and the
+    outcome decided by one rule: retrying is safe exactly when what this
+    write stored is no longer there.
+
+    - Our revision is in the stored history (``revs``, the last
+      ``REV_HISTORY``, carried forward by every write): landed, even if
+      other writers have followed it.
+    - The point is a different incarnation (``born``, the revision that
+      created it, differs from the one we wrote to) or is gone: anything we
+      stored went with the old point, so ``WriteConflict`` and a retry
+      applies the change once.
+    - Same incarnation: if we created it, we landed (since evicted). If the
+      revision we wrote on top of is still in the history, we were skipped
+      (``WriteConflict``). If it has been evicted too, ours may have been,
+      so ``WriteUnconfirmed``, which nothing retries: replaying a write
+      that landed would apply it twice.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
     coll = collection_name(domain, kind)
@@ -311,22 +324,17 @@ def upsert_entity(
     point = entity_to_point(entity, vector, rev)
     client.upsert(collection_name=coll, points=[point], update_filter=_revision_filter(entity.rev))
     stored = client.retrieve(
-        collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["rev", "revs"],
+        collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["revs", "born"],
     )
     if not stored:
-        raise WriteUnconfirmed(entity.id, domain)  # deleted since: landed or not, unknown
-    history = (stored[0].payload or {}).get("revs") or []
-    if rev not in history:
-        # Skipped for sure if the revision we wrote on top of is still there:
-        # ours would have followed it. Gone means it was evicted or the entity
-        # was deleted and recreated, either of which may have buried ours.
-        # A create (or a first write to a pre-revision entity) has no base to
-        # look for; its skip is the common case (someone created it first),
-        # and a retry merges into whatever is stored now.
-        if not entity.rev or entity.rev in history:
+        raise WriteConflict(entity.id, domain)
+    payload = stored[0].payload or {}
+    history = payload.get("revs") or []
+    if rev not in history and payload.get("born") != rev:
+        if payload.get("born") != point.payload.get("born") or entity.rev in history:
             raise WriteConflict(entity.id, domain)
         raise WriteUnconfirmed(entity.id, domain)
-    entity.rev, entity.revs = rev, point.payload["revs"]
+    entity.rev, entity.revs, entity.born = rev, point.payload["revs"], point.payload.get("born")
 
 
 def _revision_filter(rev: str | None) -> Filter:

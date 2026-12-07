@@ -67,6 +67,9 @@ class Entity:
     # Recent revisions, newest last, as read. Each write carries them forward,
     # so a writer can tell its write landed even if another followed it.
     revs: list[str] = field(default_factory=list, compare=False, repr=False)
+    # The revision that created this incarnation of the stored point; a
+    # delete and re-create starts a new one.
+    born: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 @dataclass
