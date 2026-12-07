@@ -518,20 +518,29 @@ def test_an_import_stopped_by_a_conflict_says_how_far_it_got(cli_env, embedder, 
     assert "record 2 of 2" in result.output and "person:b was not imported" in result.output
 
 
-def test_extraction_marks_an_unconfirmed_write_extracted(client, embedder, monkeypatch, caplog):
+@pytest.mark.parametrize("error", ["conflict", "unconfirmed"])
+def test_extraction_leaves_an_event_pending_on_a_write_error_and_carries_on(
+    client, embedder, monkeypatch, caplog, error,
+):
     from kipp.client import WriteUnconfirmed, get_unextracted_events
 
     write_entity(client, _entity("Lives in London."), embedder, now=NOW)
-    text = "[person:alice] Moved to Leeds."
-    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    write_entity(client, _entity("Bob fact.", eid="person:bob"), embedder, now=NOW)
+    for text in ("[person:alice] Moved to Leeds.", "[person:bob] Plays chess."):
+        store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    real = facts_mod.write_entity
+    exc = {"conflict": WriteConflict, "unconfirmed": WriteUnconfirmed}[error]
 
-    def unconfirmed(client_, entity, *a, **kw):
-        raise WriteUnconfirmed(entity.id, "shared")
+    def fail_alice(client_, entity, *a, **kw):
+        if entity.id == "person:alice":
+            raise exc(entity.id, "shared")
+        return real(client_, entity, *a, **kw)
 
-    monkeypatch.setattr(facts_mod, "write_entity", unconfirmed)
+    monkeypatch.setattr(facts_mod, "write_entity", fail_alice)
     run_extraction(client, embedder, now=NOW)
-    assert get_unextracted_events(client) == []
-    assert "could not confirm" in caplog.text
+    assert [e["text"] for e in get_unextracted_events(client)] == ["[person:alice] Moved to Leeds."]
+    assert "Plays chess." in _texts(client, "person:bob")
+    assert "left pending" in caplog.text
 
 
 def test_a_move_does_not_re_create_a_target_deleted_after_a_conflict(client, embedder, monkeypatch):

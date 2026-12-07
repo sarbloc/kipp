@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from kipp.client import (
-    WriteUnconfirmed,
+    WriteError,
     get_unextracted_events,
     mark_event_extracted,
     scroll_entities,
@@ -138,12 +138,13 @@ def run_extraction(
 
             try:
                 merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
-            except WriteUnconfirmed:
-                # Probably landed (only many follow-up writes cause this). Mark it
-                # done rather than let a later run apply the observation twice.
-                log.warning("extract: could not confirm %s/%s took event %s; marking it "
-                            "extracted rather than risk applying it twice", domain, entity.id, event_id)
-                enriched.add(event_id)
+            except WriteError as exc:
+                # Leave the event pending and carry on with the rest. An
+                # unconfirmed write was most likely skipped (a pre-revision
+                # entity's first write lost to another writer); in the rare
+                # case it landed, the re-run adds one to the fact's hit count.
+                log.warning("extract: event %s left pending: %s", event_id, exc)
+                skipped.add(event_id)
                 continue
             if merged is not None:  # None: deleted since the run started; not resurrected
                 entity.facts = merged.facts
