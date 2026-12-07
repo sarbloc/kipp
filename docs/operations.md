@@ -71,10 +71,10 @@ writing again. Upgrade every process sharing a store together.
 
 Extraction writes each event's sentences to an entity in one write, settles
 each event as soon as it's done, and carries on with the rest. An event none
-of whose writes landed (lost the race 8 times, or its entity was deleted)
+of whose writes landed (lost the race 8 times, or its entity was already gone)
 stays pending for the next run. An event that may have partly or wholly
-landed (a write it couldn't confirm, or with untagged matching one entity
-written and another not) is set aside: `set_aside` on the event holds the
+landed (a write it couldn't confirm, an entity deleted while being written,
+or with untagged matching one entity written and another not) is set aside: `set_aside` on the event holds the
 reason, the run summary lists it (`set_aside_events`, and `SET ASIDE` lines
 from `kipp extract`), and it's never replayed automatically, since a replay
 could re-assert a fact superseded since. Check its entities and re-store

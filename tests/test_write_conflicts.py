@@ -453,9 +453,11 @@ def test_an_entity_deleted_between_read_and_write_is_not_re_created(client, embe
         return entity
 
     monkeypatch.setattr(facts_mod, "get_entity", delete_after_read)
-    run_extraction(client, embedder, now=NOW)
+    summary = run_extraction(client, embedder, now=NOW)
     assert get_entity(client, "person:alice") is None
-    assert [e["text"] for e in get_unextracted_events(client)] == [text]
+    # Indistinguishable from a delete just after the write landed: set aside.
+    assert get_unextracted_events(client) == []
+    assert [i["reason"] for i in summary["set_aside_events"]] == ["unconfirmed"]
 
 
 def test_memory_store_reports_a_delete_under_its_write(client, embedder, monkeypatch):
@@ -554,6 +556,24 @@ def test_extraction_handles_a_write_error_per_event_and_carries_on(
         [point] = client.retrieve("events", ids=[item["event"]], with_payload=True)
         assert point.payload["set_aside"] == "unconfirmed" and not point.payload.get("resolved")
         assert "set aside" in caplog.text
+
+
+def test_extraction_sets_aside_an_event_whose_entity_went_during_the_write(client, embedder, monkeypatch):
+    from kipp.client import get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    _after_first_entity_upsert(client, monkeypatch, lambda: delete_entity(client, "person:alice"))
+    summary = run_extraction(client, embedder, now=NOW)
+    monkeypatch.undo()
+    # The write may have landed before the delete: never replayed, even
+    # once the entity is re-created.
+    assert get_unextracted_events(client) == []
+    assert [i["reason"] for i in summary["set_aside_events"]] == ["unconfirmed"]
+    write_entity(client, _entity("Unrelated."), embedder, now=NOW)
+    run_extraction(client, embedder, now=NOW)
+    assert _texts(client) == ["Unrelated."]
 
 
 def test_extraction_writes_a_tagged_event_whole_or_not_at_all(client, embedder, monkeypatch):

@@ -38,7 +38,7 @@ from kipp.extract import (
     build_entity_index,
     extract_events_with_index,
 )
-from kipp.facts import update_entity
+from kipp.facts import update_entity_outcome
 from kipp.merge import merge
 from kipp.models import Entity, Fact
 
@@ -199,15 +199,22 @@ def _apply(
         return merge(fresh, new, embedder, now=now)
 
     try:
-        merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
+        merged, sent = update_entity_outcome(
+            client, embedder, entity.id, change, domain=domain, now=now,
+        )
     except WriteConflict as exc:
         log.warning("extract: %s", exc)
         return "skipped"
     except WriteUnconfirmed as exc:
         log.warning("extract: %s", exc)
         return "unconfirmed"
-    if merged is None:  # deleted since the run started; not resurrected
-        return "skipped"
+    if merged is None:
+        # Deleted while being written: it may have landed first, and a replay
+        # after a re-create would bring back what the delete removed.
+        if sent:
+            log.warning("extract: %s/%s deleted while writing to it", domain, entity.id)
+            return "unconfirmed"
+        return "skipped"  # deleted since the run started; not resurrected
     entity.facts = merged.facts
     return "landed"
 

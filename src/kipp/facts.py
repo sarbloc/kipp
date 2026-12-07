@@ -184,24 +184,44 @@ def update_entity(
 
     Raises ``WriteConflict`` if other writers win every round.
     """
+    return update_entity_outcome(
+        client, embedder, entity_id, change, domain=domain, now=now, create=create,
+    )[0]
+
+
+def update_entity_outcome(
+    client: QdrantClient,
+    embedder: EmbedderLike,
+    entity_id: str,
+    change: Callable[[Entity], Entity | None],
+    *,
+    domain: str = "shared",
+    now: datetime | None = None,
+    create: Callable[[], Entity] | None = None,
+) -> tuple[Entity | None, bool]:
+    """``update_entity``, plus whether its final attempt sent a write.
+
+    None with True: the entity was deleted while being written, so the write
+    may have landed before the delete. None with False: nothing was sent.
+    """
     seen = False
     for _ in range(WRITE_ATTEMPTS):
         entity = get_entity(client, entity_id, domain=domain)
         if entity is None:
             if create is None or seen:  # seen: deleted since an earlier attempt; not re-created
-                return None
+                return None, False
             entity = create()
         seen = entity.rev is not None
         entity = change(entity)
         if entity is None:
-            return None
+            return None, False
         try:
             if not write_entity(client, entity, embedder, domain=domain, now=now):
                 # Deleted under us. Our write may have landed first, so a retry
                 # (or create) could bring back what the delete removed.
                 log.info("%s/%s was deleted while writing it; not re-created", domain, entity_id)
-                return None
-            return entity
+                return None, True
+            return entity, True
         except WriteConflict:
             log.info("write conflict on %s/%s; retrying from a fresh read", domain, entity_id)
     log.warning("write conflict on %s/%s: gave up after %d attempts", domain, entity_id, WRITE_ATTEMPTS)
