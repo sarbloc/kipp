@@ -64,6 +64,9 @@ class Entity:
     # from a stale copy can't overwrite a newer write. None: not read from the
     # store (a new entity); "": stored before revisions existed.
     rev: Optional[str] = field(default=None, compare=False, repr=False)
+    # Recent revisions, newest last, as read. Each write carries them forward,
+    # so a writer can tell its write landed even if another followed it.
+    revs: list[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass

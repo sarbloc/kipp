@@ -218,3 +218,49 @@ def test_extraction_does_not_resurrect_an_entity_deleted_mid_run(client, embedde
     summary = run_extraction(client, embedder, now=NOW)
     assert summary["matched"] == 1  # it did try to write alice
     assert get_entity(client, "person:alice") is None
+
+
+def test_a_landed_write_followed_before_its_read_back_is_not_reapplied(client, embedder, monkeypatch):
+    mcp_server.memory_store("person", "alice", "Lives in London.")
+    real, state = client.upsert, {"raced": False}
+
+    def follow(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not state["raced"] and kwargs.get("collection_name") == "entities":
+            state["raced"] = True  # B supersedes our fact after we land, before our read-back
+            mcp_server.memory_store("person", "alice", "Lives in Paris.", supersedes="Lives in Leeds.")
+        return result
+
+    monkeypatch.setattr(client, "upsert", follow)
+    out = mcp_server.memory_store("person", "alice", "Lives in Leeds.", supersedes="Lives in London.")
+    assert out["superseded"] == "Lives in London."
+    assert _current(client) == ["Lives in Paris."]
+    assert _texts(client) == ["Lives in London.", "Lives in Leeds.", "Lives in Paris."]
+
+
+def test_the_revision_history_is_bounded(client, embedder):
+    from kipp.client import REV_HISTORY
+
+    entity = _entity("Lives in London.")
+    for _ in range(REV_HISTORY + 3):
+        write_entity(client, entity, embedder, now=NOW)
+    stored = get_entity(client, "person:alice")
+    assert len(stored.revs) == REV_HISTORY and stored.revs[-1] == stored.rev == entity.rev
+
+
+def test_an_event_whose_entity_was_deleted_mid_run_stays_pending(client, embedder, monkeypatch):
+    from kipp.client import get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    real = facts_mod.get_entity
+
+    def deleted_first(client_, eid, **kw):
+        delete_entity(client_, eid, **kw)
+        return real(client_, eid, **kw)
+
+    monkeypatch.setattr(facts_mod, "get_entity", deleted_first)
+    summary = run_extraction(client, embedder, now=NOW)
+    assert summary["matched_events"] == 0
+    assert [e["text"] for e in get_unextracted_events(client)] == [text]

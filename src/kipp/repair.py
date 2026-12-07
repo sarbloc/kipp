@@ -132,7 +132,7 @@ def apply_repair(
     for target in targets.values():
         staged = replace(target, facts=target.facts + outgoing.get(target.id, []))
         write(staged)
-        target.rev = staged.rev  # the final write must follow our own staged one
+        target.rev, target.revs = staged.rev, staged.revs  # the final write follows our staged one
     touched = {**targets, **{eid: by_id[eid] for eid in outgoing}}
     for entity in touched.values():
         write(entity)

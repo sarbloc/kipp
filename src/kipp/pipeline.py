@@ -122,7 +122,8 @@ def run_extraction(
         # Enrich matched entities. Each merge starts from a fresh read so a
         # concurrent store isn't overwritten; the index's copy is refreshed
         # with the result, so its embeddings carry over to later matches.
-        for sentence, entity in result.matched:
+        enriched: set[str] = set()
+        for (sentence, entity), event_id in zip(result.matched, result.matched_events):
             def change(fresh: Entity, entity: Entity = entity, sentence: str = sentence) -> Entity:
                 _reuse_embeddings(fresh, entity)
                 return merge(
@@ -133,17 +134,19 @@ def run_extraction(
             merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
             if merged is not None:  # None: deleted since the run started; not resurrected
                 entity.facts = merged.facts
+                enriched.add(event_id)
 
         # Mark extracted ONLY events that enriched an entity, per batch, so a
         # kill mid-run preserves completed batches. Fully-unmatched events stay
-        # unextracted as new-entity candidates.
-        for event_id in result.matched_event_ids:
+        # unextracted as new-entity candidates, and so does an event whose
+        # entity was deleted mid-run (it can land once the entity is recreated).
+        for event_id in enriched:
             mark_event_extracted(client, event_id, domain=domain)
 
         total_events += result.events_processed
         total_matched += len(result.matched)
         total_unmatched += len(result.unmatched)
-        matched_event_ids |= result.matched_event_ids
+        matched_event_ids |= enriched
         for s in result.unmatched:
             if len(unmatched_samples) >= 10:
                 break
@@ -155,7 +158,7 @@ def run_extraction(
                     "batch": batch_no,
                     "total_batches": total_batches,
                     "events_in_batch": result.events_processed,
-                    "matched_in_batch": len(result.matched_event_ids),
+                    "matched_in_batch": len(enriched),
                     "cumulative_events": total_events,
                     "total_events": len(events),
                 }

@@ -154,6 +154,11 @@ def entity_point_id(entity_id: str) -> str:
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
+# Revisions kept on each entity point. A write is recognised as landed while
+# fewer than this many writes have followed it before its read-back.
+REV_HISTORY = 16
+
+
 class WriteConflict(Exception):
     """Another writer changed the entity since it was read; nothing was written."""
 
@@ -190,6 +195,7 @@ def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None)
     }
     if rev is not None:
         payload["rev"] = rev
+        payload["revs"] = [*entity.revs, rev][-REV_HISTORY:]
     return PointStruct(
         id=entity_point_id(entity.id),
         vector=vector,
@@ -223,6 +229,7 @@ def point_to_entity(point) -> Entity:
         last_updated=p.get("last_updated", ""),
         parent=p.get("parent"),
         rev=p.get("rev") or "",
+        revs=list(p.get("revs") or []),
     )
 
 
@@ -264,19 +271,25 @@ def upsert_entity(
     if another writer has stored the entity since, nothing is written and
     ``WriteConflict`` is raised. On success ``entity.rev`` holds the new
     revision, so the same object can be written again.
+
+    A skipped upsert reports success, so the point is read back. Another
+    writer may already have followed ours, so the write counts as landed if
+    its revision is anywhere in the stored history (``revs``, carried forward
+    by every write), not only if it is the latest. Otherwise a landed write
+    would be retried and applied twice.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
     coll = collection_name(domain, kind)
     rev = uuid.uuid4().hex
-    client.upsert(
-        collection_name=coll, points=[entity_to_point(entity, vector, rev)],
-        update_filter=_revision_filter(entity.rev),
+    point = entity_to_point(entity, vector, rev)
+    client.upsert(collection_name=coll, points=[point], update_filter=_revision_filter(entity.rev))
+    stored = client.retrieve(
+        collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["rev", "revs"],
     )
-    # A filtered-out write is silently skipped, so read the revision back.
-    stored = client.retrieve(collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["rev"])
-    if not stored or (stored[0].payload or {}).get("rev") != rev:
+    payload = (stored[0].payload or {}) if stored else {}
+    if rev != payload.get("rev") and rev not in (payload.get("revs") or []):
         raise WriteConflict(entity.id, domain)
-    entity.rev = rev
+    entity.rev, entity.revs = rev, point.payload["revs"]
 
 
 def _revision_filter(rev: str | None) -> Filter:

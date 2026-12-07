@@ -74,6 +74,7 @@ class ExtractionResult:
     unmatched: list[str]  # sentences with no entity match
     events_processed: int
     matched_event_ids: set[str]  # ids of events with >=1 sentence matched to an entity
+    matched_events: list[str] = field(default_factory=list)  # event id of each ``matched`` entry
 
 
 # Leading run of bracket groups, e.g. "[preference][project:orbs] ..." .
@@ -250,6 +251,7 @@ def extract_events_with_index(
     matched: list[tuple[str, Entity]] = []
     unmatched: list[str] = []
     matched_event_ids: set[str] = set()
+    matched_events: list[str] = []
 
     for event in events:
         tag, body = parse_lead_tag(event["text"])
@@ -261,6 +263,7 @@ def extract_events_with_index(
                 continue
             for sentence in sentences:
                 matched.append((sentence, target))
+                matched_events.append(event["id"])
             if sentences:
                 matched_event_ids.add(event["id"])
             continue
@@ -273,6 +276,7 @@ def extract_events_with_index(
             )
             if entity is not None:
                 matched.append((sentence, entity))
+                matched_events.append(event["id"])
                 matched_event_ids.add(event["id"])
             else:
                 unmatched.append(sentence)
@@ -282,6 +286,7 @@ def extract_events_with_index(
         unmatched=unmatched,
         events_processed=len(events),
         matched_event_ids=matched_event_ids,
+        matched_events=matched_events,
     )
 
 
