@@ -316,7 +316,7 @@ backends. It's a separate install, not a KIPP dependency.
 
    ```ini
    [Service]
-   ExecStartPost=/usr/bin/rclone copy %h/backups/qdrant offsite:kipp-backups --exclude ".partial-*/**"
+   ExecStartPost=/usr/bin/rclone copy %h/backups/qdrant offsite:kipp-backups --exclude "/.partial-*/**"
    ```
 
    `ExecStartPost` only runs when `kipp backup` succeeded, so only complete
@@ -333,7 +333,7 @@ backends. It's a separate install, not a KIPP dependency.
 Without systemd, the same from cron:
 
 ```cron
-45 4 * * * $HOME/.local/bin/kipp backup && /usr/bin/rclone copy $HOME/backups/qdrant offsite:kipp-backups --exclude ".partial-*/**"
+45 4 * * * $HOME/.local/bin/kipp backup && /usr/bin/rclone copy $HOME/backups/qdrant offsite:kipp-backups --exclude "/.partial-*/**"
 ```
 
 To restore from the remote, copy one backup back, then restore it as
