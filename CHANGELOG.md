@@ -6,6 +6,11 @@ All notable changes to KIPP are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0]
+
+**Upgrading:** needs Qdrant server 1.17 or newer for conditional writes (the
+bundled `docker-compose.yml` runs 1.20). Existing data needs no migration.
+
 ### Added
 - `kipp mcp --http` serves the MCP tools over streamable HTTP, for agents
   that can't launch `kipp` themselves (another machine, a cloud agent).
@@ -144,6 +149,7 @@ The first release on PyPI, as `kipp-memory`. It installs the `kipp` command.
 - `kipp expire`, `compact`, `reindex` and `oversized` work on one domain or all
   of them. Example systemd units are in `contrib/systemd/`.
 
-[Unreleased]: https://github.com/sarbloc/kipp/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sarbloc/kipp/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/sarbloc/kipp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sarbloc/kipp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sarbloc/kipp/releases/tag/v0.1.0
