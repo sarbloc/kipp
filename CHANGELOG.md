@@ -6,6 +6,10 @@ All notable changes to KIPP are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0]
+
+Conversation capture, `kipp overlaps`, and per-domain export and import.
+
 ### Added
 - `kipp overlaps` (#86): lists entity pairs that cover the same ground, from
   where each current fact's nearest fact on another entity sits. It suggests a
@@ -99,5 +103,6 @@ The first release on PyPI, as `kipp-memory`. It installs the `kipp` command.
 - `kipp expire`, `compact`, `reindex` and `oversized` work on one domain or all
   of them. Example systemd units are in `contrib/systemd/`.
 
-[Unreleased]: https://github.com/sarbloc/kipp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sarbloc/kipp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sarbloc/kipp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sarbloc/kipp/releases/tag/v0.1.0
