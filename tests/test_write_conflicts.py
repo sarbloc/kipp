@@ -283,3 +283,65 @@ def test_an_event_partly_written_before_its_entity_went_stays_pending(client, em
     monkeypatch.setattr(facts_mod, "get_entity", deleted_after_first_write)
     run_extraction(client, embedder, now=NOW)
     assert [e["text"] for e in get_unextracted_events(client)] == [text]
+
+
+def _after_first_entity_upsert(client, monkeypatch, then):
+    real, state = client.upsert, {"done": False}
+
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not state["done"] and kwargs.get("collection_name") == "entities":
+            state["done"] = True
+            then()
+        return result
+
+    monkeypatch.setattr(client, "upsert", wrapped)
+
+
+def test_a_write_buried_past_the_history_is_unconfirmed_not_replayed(client, embedder, monkeypatch):
+    from kipp.client import REV_HISTORY, WriteUnconfirmed
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+
+    def bury():
+        for i in range(REV_HISTORY):
+            other = get_entity(client, "person:alice")
+            other.facts.append(Fact(text=f"Follow-up {i}.", added="2026-11-02", source="b"))
+            write_entity(client, other, embedder, now=NOW)
+
+    _after_first_entity_upsert(client, monkeypatch, bury)
+    calls = {"n": 0}
+
+    def change(entity):
+        calls["n"] += 1
+        entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
+        return entity
+
+    with pytest.raises(WriteUnconfirmed):
+        update_entity(client, embedder, "person:alice", change, now=NOW)
+    assert calls["n"] == 1  # never replayed
+    assert _texts(client).count("Mine.") == 1
+
+
+def test_a_write_whose_entity_is_deleted_before_its_read_back_is_unconfirmed(client, embedder, monkeypatch):
+    from kipp.client import WriteUnconfirmed
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    _after_first_entity_upsert(client, monkeypatch, lambda: delete_entity(client, "person:alice"))
+    entity = get_entity(client, "person:alice")
+    entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
+    with pytest.raises(WriteUnconfirmed):
+        write_entity(client, entity, embedder, now=NOW)
+    assert get_entity(client, "person:alice") is None
+
+
+def test_a_skipped_write_is_a_conflict_even_with_a_full_history(client, embedder):
+    from kipp.client import REV_HISTORY
+
+    entity = _entity("Lives in London.")
+    for _ in range(REV_HISTORY + 2):
+        write_entity(client, entity, embedder, now=NOW)
+    stale = get_entity(client, "person:alice")
+    write_entity(client, entity, embedder, now=NOW)  # moves on past stale's revision
+    with pytest.raises(WriteConflict):
+        write_entity(client, stale, embedder, now=NOW)

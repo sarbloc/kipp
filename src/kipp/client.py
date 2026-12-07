@@ -159,13 +159,37 @@ def entity_point_id(entity_id: str) -> str:
 REV_HISTORY = 16
 
 
-class WriteConflict(Exception):
+class WriteError(Exception):
+    """A conditional entity write that didn't confirm."""
+
+    def __init__(self, message: str, entity_id: str, domain: str):
+        super().__init__(message)
+        self.entity_id = entity_id
+        self.domain = domain
+
+
+class WriteConflict(WriteError):
     """Another writer changed the entity since it was read; nothing was written."""
 
     def __init__(self, entity_id: str, domain: str):
-        super().__init__(f"{domain}/{entity_id} changed since it was read; re-read and retry")
-        self.entity_id = entity_id
-        self.domain = domain
+        super().__init__(
+            f"{domain}/{entity_id} changed since it was read; re-read and retry", entity_id, domain,
+        )
+
+
+class WriteUnconfirmed(WriteError):
+    """The write may or may not have landed: too much happened before its read-back.
+
+    Never retried automatically, since replaying a write that landed applies
+    it twice. Check the entity before writing again.
+    """
+
+    def __init__(self, entity_id: str, domain: str):
+        super().__init__(
+            f"{domain}/{entity_id}: could not confirm the write landed (the entity was "
+            "deleted or rewritten many times meanwhile); check it before retrying",
+            entity_id, domain,
+        )
 
 
 def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None) -> PointStruct:
@@ -276,7 +300,10 @@ def upsert_entity(
     writer may already have followed ours, so the write counts as landed if
     its revision is anywhere in the stored history (``revs``, carried forward
     by every write), not only if it is the latest. Otherwise a landed write
-    would be retried and applied twice.
+    would be retried and applied twice. When the history can't tell (the
+    point was deleted, or so many writes followed that both our revision and
+    the one we wrote on top of were evicted), ``WriteUnconfirmed`` is raised
+    instead, which nothing retries.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
     coll = collection_name(domain, kind)
@@ -286,9 +313,15 @@ def upsert_entity(
     stored = client.retrieve(
         collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["rev", "revs"],
     )
-    payload = (stored[0].payload or {}) if stored else {}
-    if rev != payload.get("rev") and rev not in (payload.get("revs") or []):
-        raise WriteConflict(entity.id, domain)
+    if not stored:
+        raise WriteUnconfirmed(entity.id, domain)  # deleted since: landed or not, unknown
+    history = (stored[0].payload or {}).get("revs") or []
+    if rev not in history:
+        # Skipped for sure if the revision we wrote on top of is still there
+        # (ours would follow it), or the history never filled (nothing evicted).
+        if entity.rev in history or len(history) < REV_HISTORY:
+            raise WriteConflict(entity.id, domain)
+        raise WriteUnconfirmed(entity.id, domain)
     entity.rev, entity.revs = rev, point.payload["revs"]
 
 

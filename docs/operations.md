@@ -60,6 +60,12 @@ returns an error and the CLI exits non-zero; nothing is half-written, so retry
 it. Before this, the later of two overlapping writes silently dropped the
 other's facts.
 
+Rarely, a write can't be confirmed: the entity was deleted, or rewritten 16
+times, between the write and its check. KIPP reports that ("could not
+confirm the write landed") instead of retrying, because replaying a write
+that did land would apply it twice. Check the entity with `kipp get` before
+writing again.
+
 This needs Qdrant server 1.16 or newer (conditional upserts). The bundled
 compose file runs 1.20. Entities written by older KIPP versions have no
 revision yet. Their first write takes one and they're guarded from then on.

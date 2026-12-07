@@ -14,7 +14,7 @@ from kipp.backup import DEFAULT_KEEP, backup_all
 from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
     DOMAINS,
-    WriteConflict,
+    WriteError,
     collection_name,
     collection_stats,
     count_events,
@@ -171,7 +171,7 @@ def store(
             client, embedder, full_id, change, domain=domain,
             create=lambda: Entity(id=full_id, type=entity_type),
         )
-    except WriteConflict as exc:
+    except WriteError as exc:
         raise click.ClickException(str(exc))
 
     click.echo(f"Stored: {full_id} ({current_fact_count(merged)} current facts)")
@@ -832,7 +832,7 @@ def import_cmd(file: str, domain: str):
                 client, embedder, entity.id, change, domain=d,
                 create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
             )
-        except WriteConflict as exc:
+        except WriteError as exc:
             raise click.ClickException(f"{exc} (import stopped; re-run it to finish)")
 
     counts = Counter(d for d, _ in selected)
@@ -880,7 +880,7 @@ def repair(domain: str, apply_changes: bool):
         if apply_changes and plan.moves:
             try:
                 rewritten = apply_repair(client, embedder, d, entities, plan, now)
-            except WriteConflict as exc:
+            except WriteError as exc:
                 raise click.ClickException(
                     f"{exc}: stopped before losing anything (a fact may be on both "
                     "entities); re-run repair to finish"
