@@ -623,16 +623,19 @@ def mark_event_extracted(
     )
 
 
-def mark_event_unconfirmed(client: QdrantClient, event_id: str, *, domain: str = "shared") -> None:
+def mark_event_set_aside(
+    client: QdrantClient, event_id: str, reason: str, *, domain: str = "shared",
+) -> None:
     """Take an event out of the extraction queue without marking it resolved.
 
-    For an event whose write couldn't be confirmed (``WriteUnconfirmed``):
-    replaying it could re-assert a fact superseded since, so it's left for a
-    person to check. ``unconfirmed`` marks it; it expires with other events.
+    For an event extraction may have partly or wholly applied (``reason``:
+    ``"partial"`` or ``"unconfirmed"``): replaying it could re-assert a fact
+    superseded since, so it's left for a person to check. ``set_aside`` holds
+    the reason; the event expires with the others.
     """
     client.set_payload(
         collection_name=collection_name(domain, "events"),
-        payload={"extracted": True, "unconfirmed": True},
+        payload={"extracted": True, "set_aside": reason},
         points=[event_id],
     )
 

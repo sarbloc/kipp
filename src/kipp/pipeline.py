@@ -9,9 +9,8 @@ re-introduced the burn-all bug (issue #14). One code path, one behaviour.
 
 Events are processed in batches so that:
   - progress is visible on bulk runs (an optional per-batch callback), and
-  - partial work survives a kill — each batch upserts its matched entities and
-    marks ONLY that batch's matched events extracted before the next batch
-    starts (issue #12).
+  - partial work survives a kill — each matched event is marked extracted as
+    soon as its writes land (issue #12), so a kill replays at most one event.
 
 The entity index is embedded once for the whole run (``build_entity_index``),
 not per batch: this is what removes the ``O(events × sentences × entities)``
@@ -31,7 +30,7 @@ from kipp.client import (
     WriteUnconfirmed,
     get_unextracted_events,
     mark_event_extracted,
-    mark_event_unconfirmed,
+    mark_event_set_aside,
     scroll_entities,
 )
 from kipp.extract import (
@@ -59,7 +58,7 @@ def _empty_summary() -> dict[str, Any]:
         "unmatched": 0,
         "matched_events": 0,
         "unmatched_samples": [],
-        "unconfirmed_events": [],
+        "set_aside_events": [],
     }
 
 
@@ -116,7 +115,7 @@ def run_extraction(
     total_matched = 0
     total_unmatched = 0
     matched_event_ids: set[str] = set()
-    unconfirmed_ids: set[str] = set()
+    set_aside: list[dict[str, str]] = []
     unmatched_samples: list[str] = []
     total_batches = (len(events) + batch_size - 1) // batch_size
 
@@ -127,52 +126,36 @@ def run_extraction(
             match_untagged=match_untagged,
         )
 
-        # Enrich matched entities. Each merge starts from a fresh read so a
-        # concurrent store isn't overwritten; the index's copy is refreshed
-        # with the result, so its embeddings carry over to later matches.
-        enriched: set[str] = set()
-        skipped: set[str] = set()
-        unconfirmed: set[str] = set()
+        # Enrich matched entities, one write per (event, entity): a tagged
+        # event lands whole or not at all. Each merge starts from a fresh read
+        # so a concurrent store isn't overwritten; the index's copy is
+        # refreshed with the result, so its embeddings carry over.
+        writes: dict[str, dict[str, tuple[Entity, list[str]]]] = {}
         for (sentence, entity), event_id in zip(result.matched, result.matched_events):
-            def change(fresh: Entity, entity: Entity = entity, sentence: str = sentence) -> Entity:
-                _reuse_embeddings(fresh, entity)
-                return merge(
-                    fresh, [Fact(text=sentence, added=today, source="extract")],
-                    embedder, now=now,
-                )
+            writes.setdefault(event_id, {}).setdefault(entity.id, (entity, []))[1].append(sentence)
 
-            try:
-                merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
-            except WriteConflict as exc:
-                # Provably not applied: leave the event pending, carry on.
-                log.warning("extract: event %s left pending: %s", event_id, exc)
-                skipped.add(event_id)
-                continue
-            except WriteUnconfirmed as exc:
-                # May have landed. Replaying it could re-assert a fact
-                # superseded since, so it's set aside for a person to check.
-                log.warning("extract: event %s set aside, check it: %s", event_id, exc)
-                unconfirmed.add(event_id)
-                continue
-            if merged is not None:  # None: deleted since the run started; not resurrected
-                entity.facts = merged.facts
+        enriched: set[str] = set()
+        for event_id, targets in writes.items():
+            outcomes = [
+                _apply(client, embedder, entity, sentences, domain=domain, now=now, today=today)
+                for entity, sentences in targets.values()
+            ]
+            # Each event is settled as soon as it's done, so a kill replays
+            # at most the event in flight.
+            if all(o == "landed" for o in outcomes):
+                mark_event_extracted(client, event_id, domain=domain)
                 enriched.add(event_id)
+            elif "landed" not in outcomes and "unconfirmed" not in outcomes:
+                # Provably nothing applied (lost the race, or the entity was
+                # deleted since the run started): pending for the next run.
+                log.warning("extract: event %s left pending", event_id)
             else:
-                skipped.add(event_id)
-        # An event with any sentence skipped stays pending as a whole: a
-        # re-run after the entity is recreated lands the rest (merge dedups
-        # the sentences that did land).
-        enriched -= skipped | unconfirmed
-        for event_id in unconfirmed:
-            mark_event_unconfirmed(client, event_id, domain=domain)
-        unconfirmed_ids |= unconfirmed
-
-        # Mark extracted ONLY events that enriched an entity, per batch, so a
-        # kill mid-run preserves completed batches. Fully-unmatched events stay
-        # unextracted as new-entity candidates, and so does an event whose
-        # entity was deleted mid-run (it can land once the entity is recreated).
-        for event_id in enriched:
-            mark_event_extracted(client, event_id, domain=domain)
+                # Partly applied, or may have landed. Replaying it could
+                # re-assert a fact superseded since: set aside for a person.
+                reason = "unconfirmed" if "unconfirmed" in outcomes else "partial"
+                log.warning("extract: event %s set aside (%s), check it", event_id, reason)
+                mark_event_set_aside(client, event_id, reason, domain=domain)
+                set_aside.append({"event": event_id, "reason": reason})
 
         total_events += result.events_processed
         total_matched += len(result.matched)
@@ -201,8 +184,32 @@ def run_extraction(
         "unmatched": total_unmatched,
         "matched_events": len(matched_event_ids),
         "unmatched_samples": unmatched_samples,
-        "unconfirmed_events": sorted(unconfirmed_ids),
+        "set_aside_events": set_aside,
     }
+
+
+def _apply(
+    client, embedder, entity: Entity, sentences: list[str], *,
+    domain: str, now: datetime, today: str,
+) -> str:
+    """Merge one event's sentences into ``entity``: landed, skipped or unconfirmed."""
+    def change(fresh: Entity) -> Entity:
+        _reuse_embeddings(fresh, entity)
+        new = [Fact(text=s, added=today, source="extract") for s in sentences]
+        return merge(fresh, new, embedder, now=now)
+
+    try:
+        merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
+    except WriteConflict as exc:
+        log.warning("extract: %s", exc)
+        return "skipped"
+    except WriteUnconfirmed as exc:
+        log.warning("extract: %s", exc)
+        return "unconfirmed"
+    if merged is None:  # deleted since the run started; not resurrected
+        return "skipped"
+    entity.facts = merged.facts
+    return "landed"
 
 
 def _reuse_embeddings(fresh: Entity, cached: Entity) -> None:

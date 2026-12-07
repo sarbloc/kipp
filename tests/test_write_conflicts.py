@@ -274,23 +274,23 @@ def test_an_event_whose_entity_was_deleted_mid_run_stays_pending(client, embedde
     assert [e["text"] for e in get_unextracted_events(client)] == [text]
 
 
-def test_an_event_partly_written_before_its_entity_went_stays_pending(client, embedder, monkeypatch):
+def test_an_event_whose_entity_went_before_its_write_stays_pending(client, embedder, monkeypatch):
     from kipp.client import get_unextracted_events
 
     write_entity(client, _entity("Lives in London."), embedder, now=NOW)
     text = "[person:alice] Moved to Leeds. Plays chess."
     store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
-    real, reads = facts_mod.get_entity, {"n": 0}
+    real = facts_mod.get_entity
 
-    def deleted_after_first_write(client_, eid, **kw):
-        reads["n"] += 1
-        if reads["n"] == 2:  # the second sentence's read: deleted after the first landed
-            delete_entity(client_, eid, **kw)
+    def deleted_first(client_, eid, **kw):
+        delete_entity(client_, eid, **kw)
         return real(client_, eid, **kw)
 
-    monkeypatch.setattr(facts_mod, "get_entity", deleted_after_first_write)
-    run_extraction(client, embedder, now=NOW)
+    monkeypatch.setattr(facts_mod, "get_entity", deleted_first)
+    summary = run_extraction(client, embedder, now=NOW)
+    assert get_entity(client, "person:alice") is None
     assert [e["text"] for e in get_unextracted_events(client)] == [text]
+    assert summary["set_aside_events"] == []
 
 
 def _after_first_entity_upsert(client, monkeypatch, then):
@@ -543,16 +543,78 @@ def test_extraction_handles_a_write_error_per_event_and_carries_on(
     if error == "conflict":
         # Provably not applied: retried by the next run.
         assert pending == ["[person:alice] Moved to Leeds."]
-        assert summary["unconfirmed_events"] == []
+        assert summary["set_aside_events"] == []
         assert "left pending" in caplog.text
     else:
         # May have landed: set aside, never replayed (a replay could
         # re-assert a fact superseded since), and reported.
         assert pending == []
-        [event_id] = summary["unconfirmed_events"]
-        [point] = client.retrieve("events", ids=[event_id], with_payload=True)
-        assert point.payload["unconfirmed"] is True and not point.payload.get("resolved")
+        [item] = summary["set_aside_events"]
+        assert item["reason"] == "unconfirmed"
+        [point] = client.retrieve("events", ids=[item["event"]], with_payload=True)
+        assert point.payload["set_aside"] == "unconfirmed" and not point.payload.get("resolved")
         assert "set aside" in caplog.text
+
+
+def test_extraction_writes_a_tagged_event_whole_or_not_at_all(client, embedder, monkeypatch):
+    from kipp.client import get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds. Plays chess."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+    calls = []
+
+    def lose(client_, entity, *a, **kw):
+        calls.append(entity.id)
+        raise WriteConflict(entity.id, "shared")
+
+    monkeypatch.setattr(facts_mod, "write_entity", lose)
+    run_extraction(client, embedder, now=NOW)
+    # One write per attempt carrying both sentences: nothing half-applied to replay.
+    assert calls == ["person:alice"] * WRITE_ATTEMPTS
+    assert _texts(client) == ["Lives in London."]
+    assert [e["text"] for e in get_unextracted_events(client)] == [text]
+    monkeypatch.undo()
+    run_extraction(client, embedder, now=NOW)
+    assert _texts(client) == ["Lives in London.", "Moved to Leeds.", "Plays chess."]
+
+
+def test_extraction_sets_aside_an_event_written_to_one_entity_but_not_another(
+    client, embedder, monkeypatch,
+):
+    import kipp.pipeline as pipeline_mod
+    from kipp.client import get_unextracted_events
+    from kipp.extract import ExtractionResult
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    write_entity(client, _entity("Bob fact.", eid="person:bob"), embedder, now=NOW)
+    event_id = str(uuid.uuid4())
+    text = "Alice moved to Leeds. Bob plays chess."
+    store_event(client, event_id, text, embedder.embed(text), NOW.isoformat())
+
+    def split_match(batch, index, *a, **kw):  # stands in for untagged matching
+        alice, bob = index.by_id["person:alice"], index.by_id["person:bob"]
+        return ExtractionResult(
+            matched=[("Alice moved to Leeds.", alice), ("Bob plays chess.", bob)],
+            unmatched=[], events_processed=1, matched_event_ids={event_id},
+            matched_events=[event_id, event_id],
+        )
+
+    real = facts_mod.write_entity
+
+    def lose_bob(client_, entity, *a, **kw):
+        if entity.id == "person:bob":
+            raise WriteConflict(entity.id, "shared")
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(pipeline_mod, "extract_events_with_index", split_match)
+    monkeypatch.setattr(facts_mod, "write_entity", lose_bob)
+    summary = run_extraction(client, embedder, now=NOW)
+    assert "Alice moved to Leeds." in _texts(client)
+    # Alice's sentence landed: replaying the event could re-assert it after
+    # it's superseded, so it's set aside, not left pending.
+    assert get_unextracted_events(client) == []
+    assert summary["set_aside_events"] == [{"event": event_id, "reason": "partial"}]
 
 
 def test_a_move_does_not_re_create_a_target_deleted_after_a_conflict(client, embedder, monkeypatch):

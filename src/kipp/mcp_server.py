@@ -413,18 +413,19 @@ def memory_extract(
     it misattributed most facts in practice (issue #33). Tag your memory_event
     text with its subject so it routes deterministically.
 
-    Events are processed in batches (batch_size); each batch upserts its
-    enriched entities and marks ONLY its matched events extracted before the
-    next batch, so a large backlog makes incremental, kill-safe progress.
+    Events are processed in batches (batch_size); each matched event is marked
+    extracted as soon as its writes land, so a large backlog makes
+    incremental, kill-safe progress.
     Fully-unmatched events stay unextracted so an external LLM agent can turn
     them into new entities via memory_store, then call memory_event_resolve.
     (Tradeoff: an event with a MIX of matched and unmatched sentences is marked
     extracted because >=1 matched, so its unmatched sentences are not separately
     surfaced. Acceptable for now.)
 
-    An event whose entity write couldn't be confirmed is set aside rather than
-    replayed: it's listed in ``unconfirmed_events``; check that entity with
-    memory_get and re-store the fact if it's missing.
+    An event extraction may have partly or wholly applied (a write it couldn't
+    confirm, or one entity written and another not) is set aside rather than
+    replayed: it's listed in ``set_aside_events`` with the reason. Check its
+    entities with memory_get and re-store any fact that's missing.
 
     ``threshold`` is the cosine gate for a sentence→fact match, used only with
     ``match_untagged`` (default: the tuned MATCH_THRESHOLD).

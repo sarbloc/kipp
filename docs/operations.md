@@ -69,11 +69,16 @@ retrying, because replaying a write that did land would apply it twice, or
 re-assert a fact superseded since. Check the entity with `kipp get` before
 writing again. Upgrade every process sharing a store together.
 
-Extraction handles both per event and carries on with the rest. An event
-whose write lost the race 8 times stays pending for the next run. An event
-whose write couldn't be confirmed is set aside: marked `unconfirmed` on the
-event, listed in the run summary (`unconfirmed_events`, and `UNCONFIRMED`
-lines from `kipp extract`), and never replayed automatically.
+Extraction writes each event's sentences to an entity in one write, settles
+each event as soon as it's done, and carries on with the rest. An event none
+of whose writes landed (lost the race 8 times, or its entity was deleted)
+stays pending for the next run. An event that may have partly or wholly
+landed (a write it couldn't confirm, or with untagged matching one entity
+written and another not) is set aside: `set_aside` on the event holds the
+reason, the run summary lists it (`set_aside_events`, and `SET ASIDE` lines
+from `kipp extract`), and it's never replayed automatically, since a replay
+could re-assert a fact superseded since. Check its entities and re-store
+what's missing.
 
 This needs Qdrant server 1.17 or newer (conditional writes). The bundled
 compose file runs 1.20. Entities written by older KIPP versions have no
