@@ -186,6 +186,9 @@ class RestoreClient(FakeClient):
     def collection_exists(self, collection_name):
         return collection_name in self.points
 
+    def get_collections(self):
+        return SimpleNamespace(collections=[SimpleNamespace(name=n) for n in self.points])
+
     def list_snapshots(self, collection_name):
         return [SimpleNamespace(name=s) for c, s in self.server_copies if c == collection_name]
 
@@ -364,9 +367,35 @@ def test_restore_failure_names_the_rollback(restore_cli, monkeypatch):
     assert "To roll back: kipp restore 20261201T090000Z" in result.output
 
 
-def test_restoring_entities_alone_notes_the_stale_fact_index(restore_cli):
+@pytest.mark.parametrize("selection, noted", [
+    (["entities"], True), (["facts"], True), (["entities", "facts"], True),  # decisions left out
+    (["events"], False),
+])
+def test_restoring_part_of_a_domain_notes_the_stale_fact_index(restore_cli, selection, noted):
     client, run = restore_cli
-    result = run(STAMP, "--collection", "entities")
-    assert "kipp reindex --domain shared" in result.output
-    result = run(STAMP, "--collection", "entities", "--collection", "facts")
-    assert "reindex" not in result.output
+    args = [a for name in selection for a in ("--collection", name)]
+    result = run(STAMP, *args)
+    assert ("kipp reindex --domain shared" in result.output) is noted
+
+
+def test_restore_rollback_names_collections_it_created(restore_cli, monkeypatch, tmp_path):
+    import kipp.cli as cli
+
+    client, run = restore_cli
+    del client.points["entities"]  # missing before the restore: Qdrant creates it
+    monkeypatch.setattr(cli, "_snapshot_http", lambda c: http_with_uploads(client, refuse={"facts"}))
+    result = run(STAMP, "--apply", "--collection", "entities", "--collection", "facts")
+    assert result.exit_code != 0
+    assert (f"To roll back: kipp restore 20261201T090000Z --dest {tmp_path} --collection facts "
+            "--apply; then delete entities, which didn't exist before the restore.") in " ".join(result.output.split())
+
+
+def test_a_failed_count_still_reports_the_upload_as_done(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+    client.count = lambda *a, **kw: (_ for _ in ()).throw(httpx.ConnectError("gone"))
+
+    with pytest.raises(RestoreError, match="Already restored: entities") as info:
+        restore_all(client, http_with_uploads(client), backup, ["entities", "facts"])
+    assert info.value.restored == ["entities"]

@@ -223,12 +223,14 @@ def restore_all(
     on a mismatch.
     """
     counts: dict[str, int] = {}
+    replaced: list[str] = []
     for name in names:
         try:
             _upload(client, http, backup, name)
+            replaced.append(name)  # before counting: a failed count doesn't undo the upload
             counts[name] = client.count(name, exact=True).count
         except Exception as exc:
-            raise RestoreError(name, list(counts), exc) from exc
+            raise RestoreError(name, replaced, exc) from exc
     return counts
 
 

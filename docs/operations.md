@@ -285,10 +285,13 @@ restored and prints the command that rolls back to the fresh backup.
 Stop every KIPP writer first: the MCP servers (agent sessions) and the timers.
 A write that lands during a restore is lost, or makes a count differ.
 
-Restore a domain's `entities` and `decisions` together with its `facts`, or
-run `kipp reindex --domain <domain>` afterwards; KIPP reminds you. The fact
-index is derived from the entities, so restoring one without the other leaves
-search out of step.
+Restore a domain's `entities`, `decisions` and `facts` together, or run
+`kipp reindex --domain <domain>` afterwards; KIPP reminds you. The fact index
+is derived from the other two, so restoring part of the group leaves search
+out of step.
+
+A collection that didn't exist before the restore isn't in the safety backup;
+the rollback instructions say to delete it.
 
 ## systemd timers
 

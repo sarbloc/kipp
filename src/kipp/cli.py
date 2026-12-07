@@ -1,5 +1,6 @@
 """CLI entry point for the memory command."""
 
+import shlex
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -955,9 +956,9 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
 
     client = get_client(timeout=BACKUP_TIMEOUT)
     click.echo(f"Backup {stamp} ({backup.created or 'no date'}), files verified:")
+    missing = [n for n in names if not client.collection_exists(n)]
     for name in names:
-        now_count = client.count(name, exact=True).count if client.collection_exists(name) else None
-        now_text = "missing" if now_count is None else f"{now_count} now"
+        now_text = "missing" if name in missing else f"{client.count(name, exact=True).count} now"
         click.echo(f"  {name:20s} {backup.collections[name]['points']:6d} points in backup, {now_text}")
     for note in _index_notes(names):
         click.echo(f"Note: {note}")
@@ -968,7 +969,7 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
     with _snapshot_http(client) as http:
         safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
         click.echo(f"Safety backup of every collection: {safety.path}")
-        rollback = f"kipp restore {safety.path.name} --dest {dest} --apply"
+        rollback = _rollback_hint(safety.path.name, dest, names, missing)
         try:
             counts = restore_all(client, http, backup, names)
         except RestoreError as exc:
@@ -984,14 +985,30 @@ def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: boo
     click.echo(f"Restored {len(names)} collection(s) from {stamp}.")
 
 
+def _rollback_hint(safety: str, dest: Path, names: list[str], missing: list[str]) -> str:
+    """The command that puts back what a restore replaced, from its safety backup."""
+    existed = [n for n in names if n not in missing]
+    parts = []
+    if existed:
+        args = ["kipp", "restore", safety, "--dest", str(dest)]
+        for name in existed:
+            args += ["--collection", name]
+        parts.append(shlex.join([*args, "--apply"]))
+    if missing:
+        parts.append(f"delete {', '.join(missing)}, which didn't exist before the restore")
+    return "; then ".join(parts) + "."
+
+
 def _index_notes(names: list[str]) -> list[str]:
-    """Entities or decisions restored without their domain's fact index leave it stale."""
+    """Part of a domain's entities/decisions/facts restored leaves its fact index out of step."""
     notes = []
     for domain in DOMAINS:
-        records = [collection_name(domain, k) for k in COLLECTION_KINDS if k in ("entities", "decisions")]
-        if any(n in names for n in records) and collection_name(domain, "facts") not in names:
-            notes.append(f"{domain}'s fact index isn't being restored with it; "
-                         f"run `kipp reindex --domain {domain}` afterwards.")
+        group = [collection_name(domain, k) for k in COLLECTION_KINDS if k != "events"]
+        touched = [n for n in group if n in names]
+        if touched and len(touched) < len(group):
+            notes.append(f"restoring only {', '.join(touched)} of {domain}'s {', '.join(group)} "
+                         f"leaves its fact index out of step; run `kipp reindex --domain {domain}` "
+                         f"afterwards.")
     return notes
 
 
