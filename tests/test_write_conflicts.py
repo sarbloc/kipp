@@ -65,9 +65,12 @@ def test_a_write_from_a_stale_read_is_refused(client, embedder):
     assert _texts(client) == ["Lives in London.", "Works at Initech."]
 
 
-def test_two_creates_of_one_entity_conflict(client, embedder):
+def test_a_create_that_finds_the_entity_taken_is_unconfirmed(client, embedder):
+    from kipp.client import WriteUnconfirmed
+
+    # Skipped, or landed and then replaced by a re-created entity: no way to tell.
     write_entity(client, _entity("Lives in London."), embedder, now=NOW)
-    with pytest.raises(WriteConflict):
+    with pytest.raises(WriteUnconfirmed):
         write_entity(client, _entity("Lives in Leeds."), embedder, now=NOW)
     assert _texts(client) == ["Lives in London."]
 
@@ -92,9 +95,14 @@ def test_an_entity_stored_before_revisions_takes_one_write_then_guards(client, e
 
     first.facts.append(Fact(text="Works at Initech.", added="2026-11-02", source="a"))
     write_entity(client, first, embedder, now=NOW)
-    with pytest.raises(WriteConflict):
+    from kipp.client import WriteUnconfirmed
+    with pytest.raises(WriteUnconfirmed):  # a first write has no base revision to look for
         write_entity(client, second, embedder, now=NOW)
     assert _texts(client) == ["Lives in London.", "Works at Initech."]
+    third = get_entity(client, "person:alice")
+    write_entity(client, first, embedder, now=NOW)
+    with pytest.raises(WriteConflict):  # guarded from then on
+        write_entity(client, third, embedder, now=NOW)
 
 
 def test_decisions_are_guarded_too(client, embedder):
@@ -361,23 +369,29 @@ def test_a_skipped_write_is_a_conflict_even_with_a_full_history(client, embedder
         write_entity(client, stale, embedder, now=NOW)
 
 
-def test_a_write_whose_entity_is_recreated_before_its_read_back_lands_once_on_the_new_one(
+def test_a_write_whose_entity_is_recreated_before_its_read_back_is_unconfirmed(
     client, embedder, monkeypatch,
 ):
+    from kipp.client import WriteUnconfirmed
+
     write_entity(client, _entity("Lives in London."), embedder, now=NOW)
 
-    def recreate():
+    def recreate():  # a restore could carry our write into the new incarnation
         delete_entity(client, "person:alice")
         write_entity(client, _entity("Fresh start."), embedder, now=NOW)
 
     _after_first_entity_upsert(client, monkeypatch, recreate)
+    calls = {"n": 0}
 
     def change(entity):
+        calls["n"] += 1
         entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
         return entity
 
-    update_entity(client, embedder, "person:alice", change, now=NOW)
-    assert _texts(client) == ["Fresh start.", "Mine."]
+    with pytest.raises(WriteUnconfirmed):
+        update_entity(client, embedder, "person:alice", change, now=NOW)
+    assert calls["n"] == 1
+    assert _texts(client) == ["Fresh start."]
 
 
 def test_a_create_buried_past_the_history_still_counts_as_landed(client, embedder, monkeypatch):

@@ -306,22 +306,20 @@ def upsert_entity(
     write stored is no longer there.
 
     - Our revision is in the stored history (``revs``, the last
-      ``REV_HISTORY``, carried forward by every write): landed, even if
-      other writers have followed it.
+      ``REV_HISTORY``, carried forward by every write), or the point's
+      ``born`` is our revision (we created it): landed, even if other
+      writers have followed it.
     - The point is gone: deleted after our upsert. Treated as landed, with
       no retry (a retry could re-create what was just deleted). Whether or
       not ours landed, the result is the same as our write then the delete.
-    - The point is a different incarnation (``born``, the revision that
-      created it, differs from the one we wrote to): anything we stored
-      went with the old point, so ``WriteConflict`` and a retry applies the
-      change once.
-    - No ``born`` at all: something that skips revisions (an older KIPP)
-      rewrote it, maybe on top of ours, so ``WriteUnconfirmed``.
-    - Same incarnation: if we created it, we landed (since evicted). If the
-      revision we wrote on top of is still in the history, we were skipped
-      (``WriteConflict``). If it has been evicted too, ours may have been,
-      so ``WriteUnconfirmed``, which nothing retries: replaying a write
-      that landed would apply it twice.
+    - The revision we wrote on top of is still in the history of the same
+      incarnation (``born``, the revision that created the point): skipped,
+      so ``WriteConflict`` and a retry from a fresh read.
+    - Anything else (a different incarnation, ``born`` erased by an older
+      KIPP, our base evicted too, or a create or first write to a
+      pre-revision entity that found the point taken): ours may have
+      landed and been carried forward, so ``WriteUnconfirmed``, which
+      nothing retries. Replaying a write that landed would apply it twice.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
     coll = collection_name(domain, kind)
@@ -335,9 +333,10 @@ def upsert_entity(
         payload = stored[0].payload or {}
         history, born = payload.get("revs") or [], payload.get("born")
         if rev not in history and born != rev:
-            if born is None:  # rewritten by something that skips revisions: can't tell
-                raise WriteUnconfirmed(entity.id, domain)
-            if born != point.payload.get("born") or entity.rev in history:
+            # Retry only on proof we were skipped: the revision we wrote on
+            # top of is still in this incarnation's history, so ours would
+            # follow it. Anything else may hide a write that landed.
+            if entity.rev and entity.rev in history and born == point.payload.get("born"):
                 raise WriteConflict(entity.id, domain)
             raise WriteUnconfirmed(entity.id, domain)
     entity.rev, entity.revs, entity.born = rev, point.payload["revs"], point.payload.get("born")
