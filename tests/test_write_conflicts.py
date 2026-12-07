@@ -516,3 +516,45 @@ def test_an_import_stopped_by_a_conflict_says_how_far_it_got(cli_env, embedder, 
     result = CliRunner().invoke(cli_mod.main, ["import", str(path)])
     assert result.exit_code != 0
     assert "record 2 of 2" in result.output and "person:b was not imported" in result.output
+
+
+def test_extraction_marks_an_unconfirmed_write_extracted(client, embedder, monkeypatch, caplog):
+    from kipp.client import WriteUnconfirmed, get_unextracted_events
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    text = "[person:alice] Moved to Leeds."
+    store_event(client, str(uuid.uuid4()), text, embedder.embed(text), NOW.isoformat())
+
+    def unconfirmed(client_, entity, *a, **kw):
+        raise WriteUnconfirmed(entity.id, "shared")
+
+    monkeypatch.setattr(facts_mod, "write_entity", unconfirmed)
+    run_extraction(client, embedder, now=NOW)
+    assert get_unextracted_events(client) == []
+    assert "could not confirm" in caplog.text
+
+
+def test_a_move_does_not_re_create_a_target_deleted_after_a_conflict(client, embedder, monkeypatch):
+    import kipp.split as split_mod
+    from kipp.split import move_facts
+
+    write_entity(client, _entity("Lives in London.", "Plays chess."), embedder, now=NOW)
+    write_entity(client, _entity("Existing.", eid="person:alice-hobbies"), embedder, now=NOW)
+    real, state = split_mod.write_entity, {"n": 0}
+
+    def conflict_then_delete(client_, entity, *a, **kw):
+        if entity.id == "person:alice-hobbies" and state["n"] == 0:
+            state["n"] += 1
+            other = get_entity(client_, entity.id)
+            write_entity(client_, other, embedder, now=NOW)  # wins the race...
+            try:
+                return real(client_, entity, *a, **kw)
+            finally:
+                delete_entity(client_, entity.id)  # ...then the target is deleted before our retry
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(split_mod, "write_entity", conflict_then_delete)
+    move_facts(client, embedder, "person:alice", "person:alice-hobbies", ["Plays chess."],
+               domain="shared", now=NOW)
+    assert get_entity(client, "person:alice-hobbies") is None
+    assert "Plays chess." in _texts(client)

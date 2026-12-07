@@ -22,10 +22,12 @@ cost over the run.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from typing import Any, Callable, Optional
 
 from kipp.client import (
+    WriteUnconfirmed,
     get_unextracted_events,
     mark_event_extracted,
     scroll_entities,
@@ -38,6 +40,8 @@ from kipp.extract import (
 from kipp.facts import update_entity
 from kipp.merge import merge
 from kipp.models import Entity, Fact
+
+log = logging.getLogger(__name__)
 
 DEFAULT_BATCH_SIZE = 200
 
@@ -132,7 +136,15 @@ def run_extraction(
                     embedder, now=now,
                 )
 
-            merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
+            try:
+                merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
+            except WriteUnconfirmed:
+                # Probably landed (only many follow-up writes cause this). Mark it
+                # done rather than let a later run apply the observation twice.
+                log.warning("extract: could not confirm %s/%s took event %s; marking it "
+                            "extracted rather than risk applying it twice", domain, entity.id, event_id)
+                enriched.add(event_id)
+                continue
             if merged is not None:  # None: deleted since the run started; not resurrected
                 entity.facts = merged.facts
                 enriched.add(event_id)

@@ -300,9 +300,15 @@ def _move(
             # Re-read, so a write to the target since our last one survives,
             # and take back exactly the copies we added (a copy someone has
             # since changed stays: a duplicate, not a loss).
-            target = get_entity(client, target_id, domain=domain) or Entity(
-                id=target_id, type=target_type, parent=source_id,
-            )
+            seen = target.rev is not None
+            stored_target = get_entity(client, target_id, domain=domain)
+            if stored_target is None and seen:
+                # Deleted since we read or wrote it: don't re-create it. The
+                # source check below finds nothing on it, so the source keeps all.
+                log.warning("move %s -> %s (%s): the target was deleted meanwhile; "
+                            "nothing moved", source_id, target_id, domain)
+                break
+            target = stored_target or Entity(id=target_id, type=target_type, parent=source_id)
             target.facts = _without(target.facts, appended)
         added = _land(target, facts)
         target.last_updated = now.isoformat()
