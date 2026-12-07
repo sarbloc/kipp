@@ -251,12 +251,12 @@ def restore_all(
         upload = _upload_name(backup, name)
         try:
             _upload(client, http, backup, name)
-        except (httpx.TransportError, UploadUncertain) as exc:
-            raise RestoreError(name, replaced, exc, uncertain=True, upload=upload) from exc
+        except UploadRefused as exc:  # Qdrant answered: the collection is untouched
+            raise RestoreError(name, replaced, exc) from exc
         except KeyboardInterrupt as exc:
             raise RestoreError(name, replaced, "interrupted", uncertain=True, upload=upload) from exc
-        except Exception as exc:
-            raise RestoreError(name, replaced, exc) from exc
+        except Exception as exc:  # anything short of an answer: the recovery may be running
+            raise RestoreError(name, replaced, exc, uncertain=True, upload=upload) from exc
         replaced.append(name)  # before counting: a failed count doesn't undo the upload
         try:
             counts[name] = client.count(name, exact=True).count
@@ -269,6 +269,10 @@ def restore_all(
 
 class UploadUncertain(RuntimeError):
     """A 5xx answer: Qdrant failing, or a proxy giving up on it while the recovery runs on."""
+
+
+class UploadRefused(RuntimeError):
+    """Qdrant turned the upload down (a 3xx or 4xx answer): nothing was restored."""
 
 
 def _upload_name(backup: Backup, name: str) -> str:
@@ -290,7 +294,7 @@ def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: st
             raise UploadUncertain(f"HTTP {resp.status_code}: {resp.text[:300]}")
         if not resp.is_success:  # a redirect isn't followed, so nothing was restored
             outcome = "refused"
-            raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
+            raise UploadRefused(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
         outcome = "done"
     finally:
         # An uncertain outcome leaves the upload alone: a recovery still

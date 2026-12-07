@@ -571,3 +571,14 @@ def test_identifiers_with_a_trailing_newline_are_refused(tmp_path):
     with pytest.raises(ValueError):
         load_backup(tmp_path, STAMP + "\n")
     assert unsafe_names(["entities\n", "entities"]) == ["entities\n"]
+
+
+def test_an_unreadable_upload_answer_is_uncertain(tmp_path):
+    _make_backup(tmp_path)
+    backup = load_backup(tmp_path, STAMP)
+    client = RestoreClient(BLOBS)
+    http = httpx.Client(base_url="http://qdrant", transport=httpx.MockTransport(
+        lambda r: httpx.Response(504, headers={"content-encoding": "gzip"}, content=b"not gzip")))
+    with pytest.raises(RestoreError, match="may still be recovering") as info:
+        restore_all(client, http, backup, ["entities"])
+    assert info.value.uncertain
