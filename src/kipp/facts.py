@@ -184,12 +184,14 @@ def update_entity(
 
     Raises ``WriteConflict`` if other writers win every round.
     """
+    seen = False
     for _ in range(WRITE_ATTEMPTS):
         entity = get_entity(client, entity_id, domain=domain)
         if entity is None:
-            if create is None:
+            if create is None or seen:  # seen: deleted since an earlier attempt; not re-created
                 return None
             entity = create()
+        seen = entity.rev is not None
         entity = change(entity)
         if entity is None:
             return None

@@ -823,7 +823,7 @@ def import_cmd(file: str, domain: str):
 
     wanted = set(_resolve_domains(domain))
     selected = [(d, e) for d, e in records if d in wanted]
-    for d, entity in selected:
+    for n, (d, entity) in enumerate(selected, start=1):
         def change(existing: Entity, entity: Entity = entity) -> Entity:
             if existing.parent is None:
                 existing.parent = entity.parent
@@ -835,13 +835,14 @@ def import_cmd(file: str, domain: str):
                 client, embedder, entity.id, change, domain=d,
                 create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
             )
-        except WriteUnconfirmed as exc:
-            raise click.ClickException(
-                f"{exc} (import stopped; check {entity.id} before re-running: a re-run "
-                "would count its facts' hits again if this write did land)"
-            )
         except WriteError as exc:
-            raise click.ClickException(f"{exc} (import stopped; re-run it to finish)")
+            this = (f"{entity.id} may have been imported: check it" if isinstance(exc, WriteUnconfirmed)
+                    else f"{entity.id} was not imported")
+            raise click.ClickException(
+                f"{exc}\nImport stopped at record {n} of {len(selected)}. Records before it are "
+                f"imported; {this}. Re-importing a record counts its facts' hits again, so "
+                "import only the rest."
+            )
         if written is None:
             click.echo(f"Skipped {d}/{entity.id}: deleted while importing it.", err=True)
 

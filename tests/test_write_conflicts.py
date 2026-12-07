@@ -473,3 +473,46 @@ def test_memory_store_reports_a_delete_under_its_write(client, embedder, monkeyp
     with pytest.raises(ValueError, match="deleted while storing"):
         mcp_server.memory_store("person", "alice", "Mine.")
     assert get_entity(client, "person:alice") is None
+
+
+def test_a_retry_does_not_re_create_an_entity_deleted_after_the_conflict(client, embedder):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    calls = {"n": 0}
+
+    def change(entity):
+        calls["n"] += 1
+        if calls["n"] == 1:  # another writer lands, then deletes, before our retry reads
+            other = get_entity(client, "person:alice")
+            write_entity(client, other, embedder, now=NOW)
+            delete_entity(client, "person:alice")
+        entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
+        return entity
+
+    create = lambda: _entity()  # noqa: E731
+    assert update_entity(client, embedder, "person:alice", change, now=NOW, create=create) is None
+    assert get_entity(client, "person:alice") is None
+
+
+def test_an_import_stopped_by_a_conflict_says_how_far_it_got(cli_env, embedder, monkeypatch, tmp_path):
+    import json
+
+    from click.testing import CliRunner
+
+    import kipp.cli as cli_mod
+
+    path = tmp_path / "export.json"
+    path.write_text(json.dumps([
+        {"id": f"person:{n}", "type": "person", "domain": "shared",
+         "facts": [{"text": f"{n} fact.", "added": "2026-11-01", "source": "t"}]}
+        for n in ("a", "b")
+    ]))
+
+    def fail_on_b(client, embedder, entity_id, change, **kw):
+        if entity_id == "person:b":
+            raise WriteConflict(entity_id, "shared")
+        return update_entity(client, embedder, entity_id, change, **kw)
+
+    monkeypatch.setattr(cli_mod, "update_entity", fail_on_b)
+    result = CliRunner().invoke(cli_mod.main, ["import", str(path)])
+    assert result.exit_code != 0
+    assert "record 2 of 2" in result.output and "person:b was not imported" in result.output
