@@ -96,9 +96,12 @@ def test_wildcard_bind_needs_allowed_host():
 def test_transport_security_hosts():
     loop = mcp_http.transport_security("127.0.0.1", ["kipp.example.com"])
     assert loop.enable_dns_rebinding_protection
-    assert "localhost:*" in loop.allowed_hosts
+    assert {"127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "[::1]:*"} <= set(loop.allowed_hosts)
     assert {"kipp.example.com", "kipp.example.com:*"} <= set(loop.allowed_hosts)
-    assert "https://kipp.example.com" in loop.allowed_origins
+    assert {"https://kipp.example.com", "http://localhost:*"} <= set(loop.allowed_origins)
+
+    other_loop = mcp_http.transport_security("127.0.0.2", [])
+    assert {"127.0.0.2", "127.0.0.2:*", "localhost:*"} <= set(other_loop.allowed_hosts)
 
     lan = mcp_http.transport_security("192.168.1.5", [])
     assert lan.allowed_hosts == ["192.168.1.5", "192.168.1.5:*"]
@@ -107,6 +110,21 @@ def test_transport_security_hosts():
 
     wild = mcp_http.transport_security("0.0.0.0", ["kipp.lan"])
     assert wild.allowed_hosts == ["kipp.lan", "kipp.lan:*"]
+
+
+@pytest.mark.parametrize("bind,host_header", [
+    ("127.0.0.2", "127.0.0.2:8765"),   # a loopback address other than 127.0.0.1
+    ("127.0.0.1", "localhost"),         # port omitted, as on port 80
+    ("127.0.0.1", "[::1]:8765"),
+])
+def test_loopback_host_headers_accepted(mcp_env, bind, host_header):  # noqa: F811
+    with TestClient(mcp_http.build_app(TOKEN, host=bind), base_url=BASE) as client:
+        assert _post(client, _rpc("tools/list"), headers={"Host": host_header}).status_code == 200
+
+
+def test_unlisted_origin_refused(http):
+    r = _post(http, _rpc("tools/list"), headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
 
 
 def test_unknown_host_header_refused(http):

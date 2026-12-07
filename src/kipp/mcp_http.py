@@ -25,8 +25,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 PATH = "/mcp"
 
-_LOOPBACK_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
-_LOOPBACK_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+_LOOPBACK_NAMES = ["127.0.0.1", "localhost", "[::1]"]
 
 ASGIApp = Any  # an ASGI callable
 
@@ -81,29 +80,29 @@ def resolve_token(raw: str | None, *, host: str, no_auth: bool) -> str | None:
 def transport_security(host: str, allowed_hosts: list[str]) -> TransportSecuritySettings:
     """Host and Origin checks (DNS rebinding protection), always on.
 
-    A loopback bind accepts the loopback names. Any other bind accepts the
-    address it's bound to. ``allowed_hosts`` adds the names clients use to
-    reach it: the machine's hostname, or a reverse proxy's public name.
-    A wildcard bind (0.0.0.0, ::) has no name of its own, so it needs them.
+    The bound address is accepted, plus the usual loopback names on a
+    loopback bind. ``allowed_hosts`` adds the names clients use to reach it:
+    the machine's hostname, or a reverse proxy's public name. A wildcard bind
+    (0.0.0.0, ::) has no name of its own, so it needs them. Each name is
+    accepted with any port or none (a client on port 80 or 443 omits it).
     """
     if is_wildcard(host) and not allowed_hosts:
         raise ConfigError(
             f"binding to {host} needs --allowed-host for each name clients use "
             f"to reach this server (for example --allowed-host kipp.lan)"
         )
-    hosts: list[str] = []
-    origins: list[str] = []
+    names: list[str] = []
+    if not is_wildcard(host):
+        names.append(f"[{host}]" if ":" in host and not host.startswith("[") else host)
     if is_loopback(host):
-        hosts += _LOOPBACK_HOSTS
-        origins += _LOOPBACK_ORIGINS
-    elif not is_wildcard(host):
-        name = f"[{host}]" if ":" in host and not host.startswith("[") else host
-        hosts += [name, f"{name}:*"]
-    for name in allowed_hosts:
-        hosts += [name, f"{name}:*"]
-        origins += [f"https://{name}"]
+        names += _LOOPBACK_NAMES
+    names += allowed_hosts
+    names = list(dict.fromkeys(names))
     return TransportSecuritySettings(
-        enable_dns_rebinding_protection=True, allowed_hosts=hosts, allowed_origins=origins,
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[form for n in names for form in (n, f"{n}:*")],
+        allowed_origins=[f"{scheme}://{form}" for n in names for scheme in ("http", "https")
+                         for form in (n, f"{n}:*")],
     )
 
 
