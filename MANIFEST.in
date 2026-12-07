@@ -1,0 +1,4 @@
+# Files the test suite needs when run from the sdist (issue #89).
+graft tests
+include contrib/eval.example.jsonl
+global-exclude __pycache__ *.py[cod]

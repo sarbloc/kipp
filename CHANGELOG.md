@@ -6,6 +6,11 @@ All notable changes to KIPP are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- The test suite runs from the sdist (#89): it now ships `tests/conftest.py`,
+  the test fixtures and `contrib/eval.example.jsonl`, and the LongMemEval
+  harness tests skip when `bench/` is absent.
+
 ## [0.2.0]
 
 Conversation capture, `kipp overlaps`, and per-domain export and import.
