@@ -303,15 +303,48 @@ The backups sit on the same disk as the data. They cover a bad migration or an
 accidental delete, not a dead drive. To copy them elsewhere, see
 [Off-machine copies](#off-machine-copies).
 
-To restore one collection, replacing its contents:
+### Restore
 
 ```bash
-curl -X POST "http://127.0.0.1:6333/collections/<name>/snapshots/upload?priority=snapshot" \
-     -H "api-key: $QDRANT_API_KEY" \
-     -F snapshot=@$HOME/backups/qdrant/<stamp>/<name>.snapshot
+kipp restore <stamp>                       # check the backup, show the plan
+kipp restore <stamp> --apply               # replace every collection
+kipp restore <stamp> --collection entities --collection facts --apply
 ```
 
-Collection names are listed in the backup's `manifest.json`.
+`<stamp>` is a backup directory's name, such as `20261207T044500Z`. Without
+`--apply`, nothing changes. KIPP checks each snapshot file's size and sha256
+against the backup's `manifest.json` and lists each collection's point count,
+in the backup and now. A damaged backup is refused before anything is touched.
+
+With `--apply`:
+
+1. It takes a fresh backup of every collection. Nothing is pruned, so the
+   backup you're restoring from stays.
+2. It uploads each snapshot. Qdrant checks it against the manifest's sha256
+   and replaces the collection, or creates it if it's missing.
+3. It checks each collection's point count against the manifest.
+
+If a step fails, or a count differs, KIPP says which collections were already
+restored and prints the command that rolls back to the fresh backup. That
+command passes `--no-safety-backup`, since every state is already in one of
+the two backups, and a damaged collection can't be snapshotted anyway. If an
+upload's outcome is unknown (a timeout, a 5xx answer, or Ctrl-C), Qdrant
+may still be recovering that collection: wait for its log to show the
+recovery finished before rolling back.
+
+Restore refuses a name that's an alias on the server, and only acts on
+collection names made of letters, digits, `_` and `-`.
+
+Stop every KIPP writer first: the MCP servers (agent sessions) and the timers.
+A write that lands during a restore is lost, or makes a count differ.
+
+Restore a domain's `entities`, `decisions` and `facts` together, or run
+`kipp reindex --domain <domain>` afterwards; KIPP reminds you. The fact index
+is derived from the other two, so restoring part of the group leaves search
+out of step.
+
+A collection that didn't exist before the restore isn't in the safety backup;
+the rollback instructions say to delete it.
 
 ## systemd timers
 

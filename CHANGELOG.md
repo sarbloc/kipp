@@ -6,6 +6,16 @@ All notable changes to KIPP are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `kipp restore <stamp>` puts collections back from a `kipp backup`.
+  - It's a dry run by default: it checks every snapshot against the
+    backup's manifest (size and sha256) and shows the plan.
+  - `--apply` takes a fresh safety backup first, then replaces each
+    collection (or one per `--collection`).
+  - It then checks the point counts and, on failure, prints the rollback
+    command.
+  - It replaces the manual `curl` upload in `docs/operations.md`.
+
 ### Fixed
 - Concurrent writes no longer lose facts. Two processes updating one entity
   at once (two MCP servers, or a store during `kipp expire`) used to leave

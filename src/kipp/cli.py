@@ -1,5 +1,6 @@
 """CLI entry point for the memory command."""
 
+import shlex
 import uuid
 from collections import Counter
 from dataclasses import replace
@@ -10,9 +11,18 @@ import click
 import httpx
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from kipp.backup import DEFAULT_KEEP, backup_all
+from kipp.backup import (
+    DEFAULT_KEEP,
+    RestoreError,
+    backup_all,
+    load_backup,
+    unsafe_names,
+    restore_all,
+    verify_files,
+)
 from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
+    COLLECTION_KINDS,
     DOMAINS,
     WriteError,
     WriteUnconfirmed,
@@ -920,27 +930,159 @@ def mcp():
 BACKUP_TIMEOUT = 600  # seconds, for snapshot create + download
 
 
-@main.command(name="backup")
-@click.option(
+_backup_dest = click.option(
     "--dest", type=click.Path(file_okay=False, path_type=Path),
     default=Path.home() / "backups" / "qdrant", show_default=True,
     help="Directory holding one subdirectory per backup",
 )
+
+
+def _snapshot_http(client) -> httpx.Client:
+    """An HTTP client for snapshot transfers, on the server ``client`` resolved."""
+    _, api_key = qdrant_connection()
+    headers = {"api-key": api_key} if api_key else {}
+    # client.http.client.host is the endpoint qdrant-client resolved (default
+    # port filled in), so transfers hit the same server.
+    return httpx.Client(base_url=client.http.client.host, headers=headers, timeout=BACKUP_TIMEOUT)
+
+
+@main.command(name="backup")
+@_backup_dest
 @click.option("--keep", default=DEFAULT_KEEP, show_default=True, help="Complete backups to retain")
 def backup_cmd(dest: Path, keep: int):
     """Snapshot every Qdrant collection to DEST/<stamp>/ (verified, pruned)."""
     # Snapshot creation of a large collection can outlast the 5s default.
     client = get_client(timeout=BACKUP_TIMEOUT)
-    _, api_key = qdrant_connection()
-    headers = {"api-key": api_key} if api_key else {}
-    # client.http.client.host is the endpoint qdrant-client resolved (default
-    # port filled in), so downloads hit the same server snapshots were made on.
-    with httpx.Client(base_url=client.http.client.host, headers=headers, timeout=BACKUP_TIMEOUT) as http:
+    with _snapshot_http(client) as http:
         result = backup_all(client, http, dest, datetime.now(timezone.utc), keep=keep)
     for name, entry in result.collections.items():
         click.echo(f"  {name:20s} {entry['points']:6d} points  {entry['bytes'] / 1e6:7.1f} MB")
     click.echo(f"Backed up {len(result.collections)} collections to {result.path}"
                f" ({len(result.pruned)} old backups pruned).")
+
+
+@main.command(name="restore")
+@click.argument("stamp")
+@_backup_dest
+@click.option("--collection", "collections", multiple=True,
+              help="Restore only this collection (repeatable). Default: all in the backup")
+@click.option("--apply", is_flag=True,
+              help="Replace the collections. Without it, only checks the backup and shows the plan")
+@click.option("--no-safety-backup", is_flag=True,
+              help="Skip the safety backup: for rolling back from one a failed restore just took")
+def restore_cmd(stamp: str, dest: Path, collections: tuple[str, ...], apply: bool,
+                no_safety_backup: bool):
+    """Restore collections from the backup DEST/STAMP/ (dry run unless --apply).
+
+    Checks every snapshot file against the backup's manifest first. With
+    --apply, takes a fresh backup of everything (to roll back to), replaces
+    each collection, and checks its point count against the manifest. Stop
+    every KIPP writer (MCP servers, timers) first.
+    """
+    try:
+        backup = load_backup(dest, stamp)
+    except (ValueError, FileNotFoundError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    names = list(dict.fromkeys(collections)) or sorted(backup.collections)
+    unknown = [n for n in names if n not in backup.collections]
+    if unknown:
+        raise click.ClickException(
+            f"not in backup {stamp}: {', '.join(unknown)} (it has: {', '.join(sorted(backup.collections))})"
+        )
+    bad = unsafe_names(names)
+    if bad:
+        raise click.ClickException(
+            f"restore won't act on {', '.join(map(repr, bad))}: only letters, digits, _ and - are "
+            f"safe in a collection name. Pick the others with --collection."
+        )
+    try:
+        verify_files(backup, names)
+    except RuntimeError as exc:
+        raise click.ClickException(f"backup {stamp} failed verification, nothing changed: {exc}") from exc
+
+    client = get_client(timeout=BACKUP_TIMEOUT)
+    aliases = sorted({a.alias_name for a in client.get_aliases().aliases} & set(names))
+    if aliases:
+        raise click.ClickException(
+            f"{', '.join(aliases)} are aliases on this server, not collections; "
+            f"restore won't write through an alias"
+        )
+    click.echo(f"Backup {stamp} ({backup.created or 'no date'}), files verified:")
+    missing = [n for n in names if not client.collection_exists(n)]
+    for name in names:
+        click.echo(f"  {name:20s} {backup.collections[name]['points']:6d} points in backup, "
+                   f"{_live_count_text(client, name, missing)}")
+    for note in _index_notes(names):
+        click.echo(f"Note: {note}")
+    if not apply:
+        click.echo("Dry run: nothing changed. Re-run with --apply to replace these collections.")
+        return
+
+    with _snapshot_http(client) as http:
+        if no_safety_backup:
+            click.echo("No safety backup (--no-safety-backup).")
+            rollback = f"restore again from {stamp} or another backup."  # no safety backup to name
+        else:
+            safety = backup_all(client, http, dest, datetime.now(timezone.utc), keep=None)
+            click.echo(f"Safety backup of every collection: {safety.path}")
+            rollback = _rollback_hint(safety.path.name, dest, names, missing)
+        try:
+            counts = restore_all(client, http, backup, names)
+        except RestoreError as exc:
+            raise click.ClickException(f"{exc}\nTo roll back: {rollback}") from exc
+    off = [n for n in names if counts[n] != backup.collections[n]["points"]]
+    for name in names:
+        click.echo(f"  {name:20s} restored, {counts[name]} points")
+    if off:
+        raise click.ClickException(
+            f"point counts differ from the backup for {', '.join(off)}: something wrote "
+            f"during the restore. Stop KIPP writers and restore again, or roll back.\n"
+            f"To roll back: {rollback}"
+        )
+    click.echo(f"Restored {len(names)} collection(s) from {stamp}.")
+
+
+def _live_count_text(client, name: str, missing: list[str]) -> str:
+    if name in missing:
+        return "missing"
+    try:
+        return f"{client.count(name, exact=True).count} now"
+    except Exception as exc:  # a damaged collection mustn't block restoring it
+        click.echo(f"Warning: could not count {name}: {exc}", err=True)
+        return "unreadable now"
+
+
+def _rollback_hint(safety: str, dest: Path, names: list[str], missing: list[str]) -> str:
+    """How to put back what a restore replaced, from its safety backup.
+
+    Each command sits on a line of its own, so it copies without punctuation.
+    """
+    existed = [n for n in names if n not in missing]
+    lines = []
+    if existed:
+        args = ["kipp", "restore", safety, "--dest", str(dest)]
+        for name in existed:
+            args += ["--collection", name]
+        # No second safety backup: every state is already in one of the two backups.
+        lines += ["run", "    " + shlex.join([*args, "--apply", "--no-safety-backup"])]
+    if missing:
+        lines.append(f"{'then ' if existed else ''}delete these, which didn't exist before the "
+                     f"restore: {', '.join(missing)}")
+    return "\n".join(lines)
+
+
+def _index_notes(names: list[str]) -> list[str]:
+    """Part of a domain's entities/decisions/facts restored leaves its fact index out of step."""
+    notes = []
+    for domain in DOMAINS:
+        group = [collection_name(domain, k) for k in COLLECTION_KINDS if k != "events"]
+        touched = [n for n in group if n in names]
+        if touched and len(touched) < len(group):
+            left = [n for n in group if n not in touched]
+            notes.append(f"restoring {', '.join(touched)} without {', '.join(left)} leaves "
+                         f"{domain}'s fact index out of step; run `kipp reindex --domain {domain}` "
+                         f"afterwards.")
+    return notes
 
 
 if __name__ == "__main__":
