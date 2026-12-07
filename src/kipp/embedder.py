@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 
 import numpy as np
 
 
 class Embedder:
-    """Wraps sentence-transformers for local embedding."""
+    """Wraps sentence-transformers for local embedding.
+
+    Calls are serialised: the HTTP MCP server runs tools in worker threads,
+    and a fast tokenizer used from two threads at once can fail with
+    "Already borrowed".
+    """
 
     def __init__(self, model_name: str = "all-MiniLM-L6-v2"):
         from sentence_transformers import SentenceTransformer
 
         self.model = SentenceTransformer(model_name)
+        self._lock = threading.Lock()
 
     def embed(self, text: str) -> list[float]:
-        return self.model.encode(text, normalize_embeddings=True).tolist()
+        with self._lock:
+            return self.model.encode(text, normalize_embeddings=True).tolist()
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        return self.model.encode(texts, normalize_embeddings=True).tolist()
+        with self._lock:
+            return self.model.encode(texts, normalize_embeddings=True).tolist()
 
     @property
     def window(self) -> int:
@@ -30,7 +39,8 @@ class Embedder:
         return self.model.max_seq_length - 2
 
     def count_tokens(self, text: str) -> int:
-        return len(self.model.tokenizer.tokenize(text))
+        with self._lock:
+            return len(self.model.tokenizer.tokenize(text))
 
 
 class MockEmbedder:

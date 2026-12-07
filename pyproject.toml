@@ -28,7 +28,9 @@ dependencies = [
     "click>=8.0",
     "httpx>=0.25",  # direct use in backup.py (snapshot download); also transitive via qdrant-client
     "numpy>=1.24",
-    "mcp>=1.0,<2",  # FastMCP import path removed in SDK 2.x (#29)
+    "mcp>=1.22,<2",  # FastMCP import path removed in SDK 2.x (#29); older releases break on current pydantic
+    "anyio>=4.5",  # worker threads for HTTP tool calls (mcp_server._in_thread); already required by mcp
+    "uvicorn>=0.31.1",  # serves `kipp mcp --http`; already required by mcp
 ]
 
 [project.urls]

@@ -1,5 +1,6 @@
 """CLI entry point for the memory command."""
 
+import os
 import shlex
 import uuid
 from collections import Counter
@@ -920,11 +921,45 @@ def repair(domain: str, apply_changes: bool):
 
 
 @main.command()
-def mcp():
-    """Run the MCP stdio server (used by Endurance and other MCP clients)."""
-    from kipp.mcp_server import run
+@click.option("--http", "use_http", is_flag=True,
+              help="Serve over streamable HTTP instead of stdio. Needs KIPP_MCP_TOKEN.")
+@click.option("--host", default=None, help="Address to bind with --http [default: 127.0.0.1].")
+@click.option("--port", type=click.IntRange(1, 65535), default=None,
+              help="Port to bind with --http [default: 8765].")
+@click.option("--allowed-host", "allowed_hosts", multiple=True,
+              help="A name clients use to reach the server (hostname or reverse proxy). Repeatable.")
+@click.option("--no-auth", is_flag=True,
+              help="Accept requests without a token. Loopback addresses only.")
+def mcp(use_http, host, port, allowed_hosts, no_auth):
+    """Run the MCP server: stdio by default (Endurance, Claude Code), or --http."""
+    if not use_http:
+        if host is not None or port is not None or allowed_hosts or no_auth:
+            raise click.UsageError("--host, --port, --allowed-host and --no-auth need --http")
+        from kipp.mcp_server import run
 
-    run()
+        run()
+        return
+
+    from kipp import mcp_http
+
+    host = host or mcp_http.DEFAULT_HOST
+    port = port or mcp_http.DEFAULT_PORT
+    try:
+        token = mcp_http.resolve_token(os.environ.get(mcp_http.TOKEN_ENV), host=host, no_auth=no_auth)
+        app = mcp_http.build_app(token, host=host, port=port, allowed_hosts=list(allowed_hosts))
+    except mcp_http.ConfigError as e:
+        raise click.UsageError(str(e)) from e
+    if no_auth:
+        click.echo("WARNING: --no-auth: any local process can read and write memory.", err=True)
+    elif not mcp_http.is_loopback(host):
+        click.echo(
+            f"WARNING: listening on {host} over plain HTTP; put TLS in front "
+            f"(a reverse proxy) before the token crosses a network you don't trust.",
+            err=True,
+        )
+    shown = f"[{host}]" if ":" in host else host
+    click.echo(f"KIPP MCP over HTTP at http://{shown}:{port}{mcp_http.PATH}", err=True)
+    mcp_http.serve(app, host=host, port=port)
 
 
 BACKUP_TIMEOUT = 600  # seconds, for snapshot create + download

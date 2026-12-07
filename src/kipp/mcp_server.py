@@ -1,8 +1,9 @@
-"""MCP stdio server exposing KIPP operations as tools.
+"""MCP server exposing KIPP operations as tools.
 
 Started by `kipp mcp`. Talks the Model Context Protocol over stdio so an
 MCP client (e.g. Endurance, Claude Code, etc.) can invoke memory operations
-without shelling out to the CLI.
+without shelling out to the CLI. `kipp mcp --http` serves the same tools over
+streamable HTTP instead (see mcp_http.py).
 
 Tools mirror the existing CLI verbs and add an explicit `domain` parameter
 for routing between the per-domain Qdrant collections defined in client.py.
@@ -10,10 +11,14 @@ for routing between the per-domain Qdrant collections defined in client.py.
 
 from __future__ import annotations
 
+import functools
+import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 
 from kipp.config import EVENT_TTL_DAYS
@@ -51,18 +56,55 @@ from kipp.split import check_parent, move_facts
 SEARCH_FACTS_PER_HIT = 10
 SEARCH_FACT_WORDS = 400
 
-mcp = FastMCP("kipp")
+_TOOLS: list[Callable[..., Any]] = []
+
+
+def _tool(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Register ``fn`` as an MCP tool. The function itself is returned unchanged."""
+    _TOOLS.append(fn)
+    return fn
+
+
+def _in_thread(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` as a coroutine that runs it in a worker thread.
+
+    FastMCP calls a plain function on the event loop, so one slow call (the
+    first model load, an extraction) would stall every other HTTP client.
+    The signature and docstring carry over, so the tool schema is the same.
+    """
+    @functools.wraps(fn)
+    async def call(**kwargs: Any) -> Any:
+        return await anyio.to_thread.run_sync(functools.partial(fn, **kwargs))
+
+    return call
+
+
+def build_server(*, threaded: bool = False, **settings: Any) -> FastMCP:
+    """A FastMCP server with every KIPP tool.
+
+    ``threaded`` runs each call in a worker thread, for transports with
+    several clients. stdio has one client and keeps calls on the event loop,
+    as before. ``settings`` go to FastMCP (host, port, transport security…).
+    """
+    server = FastMCP("kipp", **settings)
+    for fn in _TOOLS:
+        server.add_tool(_in_thread(fn) if threaded else fn)
+    return server
+
 
 _embedder = None
+_embedder_lock = threading.Lock()
 
 
 def _embedder_instance():
-    """Lazy-load the embedder so import time stays cheap."""
+    """Lazy-load the embedder so import time stays cheap. Loads once across threads."""
     global _embedder
     if _embedder is None:
-        from kipp.embedder import Embedder
+        with _embedder_lock:
+            if _embedder is None:
+                from kipp.embedder import Embedder
 
-        _embedder = Embedder()
+                _embedder = Embedder()
     return _embedder
 
 
@@ -94,7 +136,7 @@ def _validate_domain(domain: str) -> None:
         raise ValueError(f"Unknown domain {domain!r}; expected one of {DOMAINS}")
 
 
-@mcp.tool()
+@_tool
 def memory_store(
     entity_type: str,
     entity_id: str,
@@ -202,7 +244,7 @@ def memory_store(
     return result
 
 
-@mcp.tool()
+@_tool
 def memory_get(entity_id: str, domain: str = "shared") -> dict[str, Any] | None:
     """Retrieve a single entity by id from a domain. Returns None if missing.
 
@@ -217,7 +259,7 @@ def memory_get(entity_id: str, domain: str = "shared") -> dict[str, Any] | None:
     return {**_entity_to_dict(entity), "children": list_children(client, entity.id, domain=domain)}
 
 
-@mcp.tool()
+@_tool
 def memory_list(
     domain: str = "shared",
     entity_type: str | None = None,
@@ -235,7 +277,7 @@ def memory_list(
     ]
 
 
-@mcp.tool()
+@_tool
 def memory_search(
     query: str,
     domain: str = "shared",
@@ -299,7 +341,7 @@ def _facts_within_budget(texts: list[str]) -> int:
     return len(texts)
 
 
-@mcp.tool()
+@_tool
 def memory_move(
     source_id: str,
     target_id: str,
@@ -351,7 +393,7 @@ def memory_move(
     }
 
 
-@mcp.tool()
+@_tool
 def memory_event(
     text: str,
     domain: str = "shared",
@@ -395,7 +437,7 @@ def memory_event(
     return {"id": event_id, "domain": domain}
 
 
-@mcp.tool()
+@_tool
 def memory_extract(
     domain: str = "shared",
     since_minutes: int | None = None,
@@ -444,7 +486,7 @@ def memory_extract(
     )
 
 
-@mcp.tool()
+@_tool
 def memory_events_unextracted(
     domain: str = "shared", limit: int = 50, since_minutes: int | None = None,
 ) -> dict[str, Any]:
@@ -473,7 +515,7 @@ def memory_events_unextracted(
     return {"events": projected, "returned": len(projected)}
 
 
-@mcp.tool()
+@_tool
 def memory_event_resolve(
     event_id: str, domain: str = "shared", created_entity_id: str | None = None,
 ) -> dict[str, Any]:
@@ -491,7 +533,7 @@ def memory_event_resolve(
     return {"resolved": event_id, "created_entity_id": created_entity_id}
 
 
-@mcp.tool()
+@_tool
 def memory_embed(text: str) -> list[float]:
     """Return the MiniLM embedding (384 dims) for a string.
 
@@ -501,7 +543,7 @@ def memory_embed(text: str) -> list[float]:
     return _embedder_instance().embed(text)
 
 
-@mcp.tool()
+@_tool
 def memory_stats() -> dict[str, dict[str, Any]]:
     """Per-collection point counts for all (domain, kind) collections."""
     client = get_client()
@@ -509,8 +551,8 @@ def memory_stats() -> dict[str, dict[str, Any]]:
 
 
 def run() -> None:
-    """Entry point used by `kipp mcp`."""
-    mcp.run()
+    """Entry point used by `kipp mcp`: the stdio server."""
+    build_server().run()
 
 
 if __name__ == "__main__":
