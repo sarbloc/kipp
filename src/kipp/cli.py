@@ -942,7 +942,7 @@ def mcp(use_http, host, port, allowed_hosts, no_auth):
 
     from kipp import mcp_http
 
-    host = host or mcp_http.DEFAULT_HOST
+    host = mcp_http.bind_address(host or mcp_http.DEFAULT_HOST)
     port = port or mcp_http.DEFAULT_PORT
     try:
         token = mcp_http.resolve_token(os.environ.get(mcp_http.TOKEN_ENV), host=host, no_auth=no_auth)

@@ -34,13 +34,36 @@ class ConfigError(ValueError):
     """The HTTP server can't start with these options."""
 
 
+def bind_address(host: str) -> str:
+    """The address to bind: ``localhost`` becomes 127.0.0.1.
+
+    A name is bound to whatever the resolver says, and ``localhost`` can be
+    mapped to a reachable interface; a numeric address can't be redirected.
+    """
+    return DEFAULT_HOST if host.strip().lower() == "localhost" else host.strip()
+
+
 def is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
+    """A numeric loopback address. Names don't count: they can resolve anywhere."""
     try:
         return ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         return False
+
+
+def normalize_allowed_hosts(names: list[str]) -> list[str]:
+    """``--allowed-host`` values, lowercased (Host matching is case-sensitive).
+
+    Raises ConfigError for something that isn't a bare host name or address,
+    such as a URL.
+    """
+    out = []
+    for raw in names:
+        name = raw.strip().lower()
+        if not name or any(c in name for c in "/@?#* \t"):
+            raise ConfigError(f"--allowed-host takes a host name, like kipp.example.com, not {raw!r}")
+        out.append(name)
+    return out
 
 
 def is_wildcard(host: str) -> bool:
@@ -93,10 +116,11 @@ def transport_security(host: str, allowed_hosts: list[str]) -> TransportSecurity
         )
     names: list[str] = []
     if not is_wildcard(host):
-        names.append(f"[{host}]" if ":" in host and not host.startswith("[") else host)
+        name = host.lower()
+        names.append(f"[{name}]" if ":" in name and not name.startswith("[") else name)
     if is_loopback(host):
         names += _LOOPBACK_NAMES
-    names += allowed_hosts
+    names += normalize_allowed_hosts(allowed_hosts)
     names = list(dict.fromkeys(names))
     return TransportSecuritySettings(
         enable_dns_rebinding_protection=True,

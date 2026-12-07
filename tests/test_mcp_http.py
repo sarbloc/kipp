@@ -73,12 +73,22 @@ def test_token_is_stripped():
     assert mcp_http.resolve_token(f"  {TOKEN}\n", host="127.0.0.1", no_auth=False) == TOKEN
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "127.0.0.2"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "127.0.0.2"])
 def test_no_auth_on_loopback(host):
     assert mcp_http.resolve_token(TOKEN, host=host, no_auth=True) is None
 
 
-@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "kipp.lan"])
+def test_localhost_binds_numeric():
+    """A name binds wherever it resolves, so localhost is pinned to 127.0.0.1."""
+    assert mcp_http.bind_address("localhost") == "127.0.0.1"
+    assert mcp_http.bind_address(" LocalHost ") == "127.0.0.1"
+    assert mcp_http.bind_address("::1") == "::1"
+    assert mcp_http.bind_address("kipp.lan") == "kipp.lan"
+
+
+# A name, even localhost, isn't trusted as loopback: it could resolve to a
+# reachable interface. The CLI turns localhost into 127.0.0.1 first.
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "kipp.lan", "localhost"])
 def test_no_auth_refused_off_loopback(host):
     with pytest.raises(mcp_http.ConfigError, match="loopback"):
         mcp_http.resolve_token(None, host=host, no_auth=True)
@@ -110,6 +120,24 @@ def test_transport_security_hosts():
 
     wild = mcp_http.transport_security("0.0.0.0", ["kipp.lan"])
     assert wild.allowed_hosts == ["kipp.lan", "kipp.lan:*"]
+
+
+def test_allowed_hosts_lowercased():
+    sec = mcp_http.transport_security("127.0.0.1", ["KIPP.Example.com"])
+    assert "kipp.example.com:*" in sec.allowed_hosts
+    assert "https://kipp.example.com" in sec.allowed_origins
+
+
+@pytest.mark.parametrize("bad", ["https://kipp.lan", "kipp.lan/mcp", "", "  ", "user@kipp.lan", "*.lan"])
+def test_allowed_host_must_be_a_name(bad):
+    with pytest.raises(mcp_http.ConfigError, match="host name"):
+        mcp_http.transport_security("127.0.0.1", [bad])
+
+
+def test_mixed_case_allowed_host_accepts_requests(mcp_env):  # noqa: F811
+    app = mcp_http.build_app(TOKEN, allowed_hosts=["KIPP.Example.com"])
+    with TestClient(app, base_url="http://kipp.example.com") as client:
+        assert _post(client, _rpc("tools/list")).status_code == 200
 
 
 @pytest.mark.parametrize("bind,host_header", [
@@ -361,6 +389,20 @@ def test_cli_http_wildcard_needs_allowed_host(served, monkeypatch):
     assert ok.exit_code == 0, ok.output
     assert "plain HTTP" in ok.output
     assert (served["host"], served["port"]) == ("0.0.0.0", 9000)
+
+
+def test_cli_localhost_no_auth_binds_127(served):
+    result = CliRunner().invoke(main, ["mcp", "--http", "--no-auth", "--host", "localhost"])
+    assert result.exit_code == 0, result.output
+    assert served["host"] == "127.0.0.1"
+
+
+def test_cli_bad_allowed_host_refuses(served, monkeypatch):
+    monkeypatch.setenv(mcp_http.TOKEN_ENV, TOKEN)
+    result = CliRunner().invoke(main, ["mcp", "--http", "--allowed-host", "https://kipp.lan"])
+    assert result.exit_code == 2
+    assert "host name" in result.output
+    assert served == {}
 
 
 def test_cli_http_no_auth_on_loopback_warns(served):
