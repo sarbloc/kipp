@@ -308,10 +308,15 @@ def upsert_entity(
     - Our revision is in the stored history (``revs``, the last
       ``REV_HISTORY``, carried forward by every write): landed, even if
       other writers have followed it.
+    - The point is gone: deleted after our upsert. Treated as landed, with
+      no retry (a retry could re-create what was just deleted). Whether or
+      not ours landed, the result is the same as our write then the delete.
     - The point is a different incarnation (``born``, the revision that
-      created it, differs from the one we wrote to) or is gone: anything we
-      stored went with the old point, so ``WriteConflict`` and a retry
-      applies the change once.
+      created it, differs from the one we wrote to): anything we stored
+      went with the old point, so ``WriteConflict`` and a retry applies the
+      change once.
+    - No ``born`` at all: something that skips revisions (an older KIPP)
+      rewrote it, maybe on top of ours, so ``WriteUnconfirmed``.
     - Same incarnation: if we created it, we landed (since evicted). If the
       revision we wrote on top of is still in the history, we were skipped
       (``WriteConflict``). If it has been evicted too, ours may have been,
@@ -326,14 +331,15 @@ def upsert_entity(
     stored = client.retrieve(
         collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["revs", "born"],
     )
-    if not stored:
-        raise WriteConflict(entity.id, domain)
-    payload = stored[0].payload or {}
-    history = payload.get("revs") or []
-    if rev not in history and payload.get("born") != rev:
-        if payload.get("born") != point.payload.get("born") or entity.rev in history:
-            raise WriteConflict(entity.id, domain)
-        raise WriteUnconfirmed(entity.id, domain)
+    if stored:
+        payload = stored[0].payload or {}
+        history, born = payload.get("revs") or [], payload.get("born")
+        if rev not in history and born != rev:
+            if born is None:  # rewritten by something that skips revisions: can't tell
+                raise WriteUnconfirmed(entity.id, domain)
+            if born != point.payload.get("born") or entity.rev in history:
+                raise WriteConflict(entity.id, domain)
+            raise WriteUnconfirmed(entity.id, domain)
     entity.rev, entity.revs, entity.born = rev, point.payload["revs"], point.payload.get("born")
 
 

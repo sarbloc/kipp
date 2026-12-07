@@ -323,19 +323,30 @@ def test_a_write_buried_past_the_history_is_unconfirmed_not_replayed(client, emb
     assert _texts(client).count("Mine.") == 1
 
 
-def test_a_write_whose_entity_is_deleted_before_its_read_back_is_retried_not_resurrected(
+def test_a_store_whose_entity_is_deleted_before_its_read_back_stays_deleted(client, embedder, monkeypatch):
+    mcp_server.memory_store("person", "alice", "Lives in London.")
+    _after_first_entity_upsert(client, monkeypatch, lambda: delete_entity(client, "person:alice"))
+    mcp_server.memory_store("person", "alice", "Mine.")  # no retry, so no re-create
+    assert get_entity(client, "person:alice") is None
+
+
+def test_a_write_rewritten_by_an_older_kipp_before_its_read_back_is_unconfirmed(
     client, embedder, monkeypatch,
 ):
-    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
-    _after_first_entity_upsert(client, monkeypatch, lambda: delete_entity(client, "person:alice"))
+    from kipp.client import WriteUnconfirmed
 
-    def change(entity):
-        entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
-        return entity
+    mcp_server.memory_store("person", "alice", "Lives in London.")
 
-    # What we wrote went with the point, so a retry is safe; with no create it stops.
-    assert update_entity(client, embedder, "person:alice", change, now=NOW) is None
-    assert get_entity(client, "person:alice") is None
+    def legacy_follow():  # reads our result and writes it back without revisions
+        theirs = get_entity(client, "person:alice")
+        theirs.facts.append(Fact(text="Plays chess.", added="2026-11-02", source="old"))
+        client.upsert(collection_name("shared", "entities"), [entity_to_point(theirs, embedder.embed("x"))])
+
+    _after_first_entity_upsert(client, monkeypatch, legacy_follow)
+    with pytest.raises(WriteUnconfirmed):
+        mcp_server.memory_store("person", "alice", "Lives in Leeds.", supersedes="Lives in London.")
+    leeds = [f for f in get_entity(client, "person:alice").facts if f.text == "Lives in Leeds."]
+    assert len(leeds) == 1
 
 
 def test_a_skipped_write_is_a_conflict_even_with_a_full_history(client, embedder):

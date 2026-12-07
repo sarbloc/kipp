@@ -60,8 +60,9 @@ returns an error and the CLI exits non-zero; nothing is half-written, so retry
 it. Before this, the later of two overlapping writes silently dropped the
 other's facts.
 
-Rarely, a write can't be confirmed: the entity was rewritten 16 or more
-times between the write and its check. KIPP reports that ("could not
+Rarely, a write can't be confirmed: between the write and its check, the
+entity was rewritten 16 or more times, or rewritten by an older KIPP (which
+doesn't track revisions). Upgrade every process sharing a store together. KIPP reports that ("could not
 confirm the write landed") instead of retrying, because replaying a write
 that did land would apply it twice. Check the entity with `kipp get` before
 writing again.
