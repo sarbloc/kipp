@@ -722,3 +722,34 @@ def test_a_source_retry_keeps_facts_whose_target_copy_went(client, embedder, mon
     assert get_entity(client, "person:alice-hobbies") is None
     assert "Plays chess." in _texts(client)  # its only copy now: kept
     assert result.moved == [] and result.left == ["Plays chess."]
+
+
+def test_the_requeue_script_replays_repair_on_snapshot_entities(client, embedder, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    from kipp.client import scroll_entities
+    from kipp.repair import EXTRACT_SOURCE
+
+    script = Path(__file__).parent.parent / "scripts" / "requeue_legacy_extracted.py"
+    if not script.exists():
+        pytest.skip("scripts/ not present (running from the sdist)")
+    spec = importlib.util.spec_from_file_location("requeue_legacy_extracted", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    dim = len(embedder.embed("probe"))
+    monkeypatch.setattr(mod, "ensure_collections", lambda scratch: [
+        scratch.create_collection(name, vectors_config=VectorParams(size=dim, distance=Distance.COSINE))
+        for name in ALL_COLLECTIONS
+    ])
+
+    alice = _entity("[person:bob] Plays chess.", "Lives in London.")
+    alice.facts[0].source = EXTRACT_SOURCE
+    bob = _entity("Plays chess.", eid="person:bob")
+    for e in (alice, bob):
+        raw = entity_to_point(e, embedder.embed(e.id))  # legacy: stored before revisions
+        client.upsert("entities", points=[raw])
+    snapshot = scroll_entities(client)
+    assert all(e.rev == "" for e in snapshot)
+    # Absorbed into bob's matching fact; before the fix every replay write was a stale update.
+    assert mod.repair_absorbers(snapshot, embedder, NOW) == {("person:bob", "Plays chess.", "2026-11-01")}
