@@ -283,7 +283,7 @@ If a step fails, or a count differs, KIPP says which collections were already
 restored and prints the command that rolls back to the fresh backup. That
 command passes `--no-safety-backup`, since every state is already in one of
 the two backups, and a damaged collection can't be snapshotted anyway. If an
-upload's outcome is unknown (a timeout, a gateway error, or Ctrl-C), Qdrant
+upload's outcome is unknown (a timeout, a 5xx answer, or Ctrl-C), Qdrant
 may still be recovering that collection: wait for its log to show the
 recovery finished before rolling back.
 

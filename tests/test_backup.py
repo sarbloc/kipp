@@ -435,7 +435,9 @@ def test_the_cli_refuses_odd_names_but_restores_the_rest(restore_cli, tmp_path):
     assert result.exit_code == 0, result.output
 
 
-@pytest.mark.parametrize("status, uncertain", [(504, True), (502, True), (307, False), (400, False)])
+@pytest.mark.parametrize("status, uncertain", [
+    (504, True), (502, True), (524, True), (500, True), (307, False), (400, False), (404, False),
+])
 def test_restore_outcome_by_upload_status(tmp_path, status, uncertain):
     _make_backup(tmp_path)
     backup = load_backup(tmp_path, STAMP)

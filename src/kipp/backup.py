@@ -268,10 +268,7 @@ def restore_all(
 
 
 class UploadUncertain(RuntimeError):
-    """A proxy answered for Qdrant (502/503/504): the recovery may still be running."""
-
-
-_GATEWAY = {502, 503, 504}
+    """A 5xx answer: Qdrant failing, or a proxy giving up on it while the recovery runs on."""
 
 
 def _upload_name(backup: Backup, name: str) -> str:
@@ -289,8 +286,8 @@ def _upload(client: SnapshotClient, http: httpx.Client, backup: Backup, name: st
                         "wait": "true"},
                 files={"snapshot": (upload, fh, "application/octet-stream")},
             )
-        if resp.status_code in _GATEWAY:
-            raise UploadUncertain(f"HTTP {resp.status_code} from a gateway: {resp.text[:300]}")
+        if resp.status_code >= 500:  # can't tell Qdrant failing from a proxy timing out
+            raise UploadUncertain(f"HTTP {resp.status_code}: {resp.text[:300]}")
         if not resp.is_success:  # a redirect isn't followed, so nothing was restored
             outcome = "refused"
             raise RuntimeError(f"Qdrant refused the snapshot ({resp.status_code}): {resp.text[:300]}")
