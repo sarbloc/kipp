@@ -16,6 +16,9 @@ All notable changes to KIPP are recorded here. The format follows
     header), and a wildcard bind requires it.
   - Tool calls run in worker threads, so one slow call doesn't stall other
     clients. stdio is unchanged.
+  - Extraction now runs one at a time per domain, across processes and
+    threads, so two clients can't apply the same event twice. Two first
+    writes into an empty database no longer race on creating collections.
   - OAuth for claude.ai and ChatGPT connectors is not supported yet (#94).
 - `kipp restore <stamp>` puts collections back from a `kipp backup`.
   - It's a dry run by default: it checks every snapshot against the

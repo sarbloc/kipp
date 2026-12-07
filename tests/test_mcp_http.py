@@ -410,3 +410,97 @@ def test_cli_http_no_auth_on_loopback_warns(served):
     assert result.exit_code == 0, result.output
     assert "--no-auth" in result.output
     assert not isinstance(served["app"], mcp_http.BearerAuth)
+
+
+# --- review fixes: host forms, locks, collection races ----------------------
+
+def test_mixed_case_host_header_accepted(mcp_env):  # noqa: F811
+    app = mcp_http.build_app(TOKEN, allowed_hosts=["kipp.example.com"])
+    with TestClient(app, base_url=BASE) as client:
+        r = _post(client, _rpc("tools/list"), headers={"Host": "KIPP.Example.com:8765"})
+        assert r.status_code == 200
+
+
+def test_ipv6_allowed_host_bracketed(mcp_env):  # noqa: F811
+    sec = mcp_http.transport_security("::", ["fd00::5", "[fd00::6]"])
+    assert {"[fd00::5]", "[fd00::5]:*", "[fd00::6]:*"} <= set(sec.allowed_hosts)
+    assert "http://[fd00::5]:*" in sec.allowed_origins
+    app = mcp_http.build_app(TOKEN, host="::", allowed_hosts=["fd00::5"])
+    with TestClient(app, base_url=BASE) as client:
+        r = _post(client, _rpc("tools/list"), headers={"Host": "[fd00::5]:8765"})
+        assert r.status_code == 200
+
+
+def test_host_lock_excludes_threads(tmp_path, monkeypatch):
+    from kipp.locks import host_lock
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    order = []
+
+    def second():
+        with host_lock("extract-shared"):
+            order.append("second")
+
+    with host_lock("extract-shared"):
+        t = threading.Thread(target=second)
+        t.start()
+        t.join(0.2)
+        assert t.is_alive()  # blocked behind the first holder
+        order.append("first")
+    t.join(5)
+    assert order == ["first", "second"]
+
+
+def test_extraction_holds_domain_lock(monkeypatch):
+    from contextlib import contextmanager
+
+    from kipp import pipeline
+
+    log = []
+
+    @contextmanager
+    def fake_lock(name):
+        log.append(("lock", name))
+        yield
+        log.append(("unlock", name))
+
+    def fake_fetch(client, *, since, domain):
+        log.append(("fetch", domain))
+        return []
+
+    monkeypatch.setattr(pipeline, "host_lock", fake_lock)
+    monkeypatch.setattr(pipeline, "get_unextracted_events", fake_fetch)
+    pipeline.run_extraction(None, None, domain="dev")
+    assert log == [("lock", "extract-dev"), ("fetch", "dev"), ("unlock", "extract-dev")]
+
+
+class _RacingClient:
+    """create_collection fails because another creator just won."""
+
+    def __init__(self, exists_after):
+        self.exists_after = exists_after
+        self.indexes = []
+
+    def create_collection(self, **kwargs):
+        raise RuntimeError("Collection already exists")
+
+    def collection_exists(self, name):
+        return self.exists_after
+
+    def create_payload_index(self, *args, **kwargs):
+        self.indexes.append(args)
+
+
+def test_record_collection_creation_tolerates_losing_race():
+    from kipp.client import _create_record_collection
+
+    client = _RacingClient(exists_after=True)
+    _create_record_collection(client, "entities")
+    assert len(client.indexes) == 3
+
+
+def test_record_collection_creation_still_raises_real_errors():
+    from kipp.client import _create_record_collection
+
+    with pytest.raises(RuntimeError):
+        _create_record_collection(_RacingClient(exists_after=False), "entities")

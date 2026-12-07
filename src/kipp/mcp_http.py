@@ -62,8 +62,16 @@ def normalize_allowed_hosts(names: list[str]) -> list[str]:
         name = raw.strip().lower()
         if not name or any(c in name for c in "/@?#* \t"):
             raise ConfigError(f"--allowed-host takes a host name, like kipp.example.com, not {raw!r}")
-        out.append(name)
+        out.append(_authority(name))
     return out
+
+
+def _authority(host: str) -> str:
+    """``host`` as it appears in a Host header: IPv6 addresses in brackets."""
+    try:
+        return f"[{host}]" if ipaddress.ip_address(host).version == 6 else host
+    except ValueError:
+        return host
 
 
 def is_wildcard(host: str) -> bool:
@@ -116,8 +124,7 @@ def transport_security(host: str, allowed_hosts: list[str]) -> TransportSecurity
         )
     names: list[str] = []
     if not is_wildcard(host):
-        name = host.lower()
-        names.append(f"[{name}]" if ":" in name and not name.startswith("[") else name)
+        names.append(_authority(host.lower()))
     if is_loopback(host):
         names += _LOOPBACK_NAMES
     names += normalize_allowed_hosts(allowed_hosts)
@@ -128,6 +135,24 @@ def transport_security(host: str, allowed_hosts: list[str]) -> TransportSecurity
         allowed_origins=[f"{scheme}://{form}" for n in names for scheme in ("http", "https")
                          for form in (n, f"{n}:*")],
     )
+
+
+class CanonicalHost:
+    """ASGI middleware: lowercase the Host and Origin headers.
+
+    Host names are case-insensitive, but the SDK's Host and Origin checks
+    compare exact strings against the (lowercased) allowlist.
+    """
+
+    def __init__(self, app: ASGIApp):
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            scope = {**scope, "headers": [
+                (k, v.lower()) if k in (b"host", b"origin") else (k, v) for k, v in scope["headers"]
+            ]}
+        await self.app(scope, receive, send)
 
 
 class BearerAuth:
@@ -192,7 +217,7 @@ def build_app(
         json_response=True,
         transport_security=transport_security(host, allowed_hosts or []),
     )
-    app = server.streamable_http_app()
+    app = CanonicalHost(server.streamable_http_app())
     return BearerAuth(app, token) if token is not None else app
 
 
