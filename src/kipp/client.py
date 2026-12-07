@@ -27,7 +27,6 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
-    HasIdCondition,
     IsEmptyCondition,
     MatchAny,
     MatchValue,
@@ -36,6 +35,7 @@ from qdrant_client.models import (
     PointStruct,
     TextIndexParams,
     TokenizerType,
+    UpdateMode,
     VectorParams,
 )
 
@@ -287,7 +287,7 @@ def get_entity(
 
 def upsert_entity(
     client: QdrantClient, entity: Entity, vector: list[float], *, domain: str = "shared",
-) -> None:
+) -> bool:
     """Upsert an entity into the appropriate (domain, kind) collection.
 
     Low-level primitive: it trusts the entity's facts to be already valid-time
@@ -299,7 +299,12 @@ def upsert_entity(
     The write is conditional on ``entity.rev``, the revision it was read at:
     if another writer has stored the entity since, nothing is written and
     ``WriteConflict`` is raised. On success ``entity.rev`` holds the new
-    revision, so the same object can be written again.
+    revision, so the same object can be written again. A new entity
+    (``rev`` None) is insert-only; any other write is update-only, so a
+    write never re-creates an entity deleted since it was read.
+
+    Returns False if the entity is gone by the read-back (deleted since),
+    True otherwise.
 
     A skipped upsert reports success, so the point is read back and the
     outcome decided by one rule: retrying is safe exactly when what this
@@ -309,9 +314,9 @@ def upsert_entity(
       ``REV_HISTORY``, carried forward by every write), or the point's
       ``born`` is our revision (we created it): landed, even if other
       writers have followed it.
-    - The point is gone: deleted after our upsert. Treated as landed, with
-      no retry (a retry could re-create what was just deleted). Whether or
-      not ours landed, the result is the same as our write then the delete.
+    - The point is gone: deleted before or after our upsert. Treated as
+      landed, with no retry (a retry could re-create what was just
+      deleted): the result is the same as our write then the delete.
     - The revision we wrote on top of is still in the history of the same
       incarnation (``born``, the revision that created the point): skipped,
       so ``WriteConflict`` and a retry from a fresh read.
@@ -325,7 +330,13 @@ def upsert_entity(
     coll = collection_name(domain, kind)
     rev = uuid.uuid4().hex
     point = entity_to_point(entity, vector, rev)
-    client.upsert(collection_name=coll, points=[point], update_filter=_revision_filter(entity.rev))
+    if entity.rev is None:
+        client.upsert(collection_name=coll, points=[point], update_mode=UpdateMode.INSERT_ONLY)
+    else:
+        client.upsert(
+            collection_name=coll, points=[point], update_mode=UpdateMode.UPDATE_ONLY,
+            update_filter=_revision_filter(entity.rev),
+        )
     stored = client.retrieve(
         collection_name=coll, ids=[entity_point_id(entity.id)], with_payload=["revs", "born"],
     )
@@ -340,17 +351,12 @@ def upsert_entity(
                 raise WriteConflict(entity.id, domain)
             raise WriteUnconfirmed(entity.id, domain)
     entity.rev, entity.revs, entity.born = rev, point.payload["revs"], point.payload.get("born")
+    return bool(stored)
 
 
-def _revision_filter(rev: str | None) -> Filter:
-    """Matches the stored point only if it is still at revision ``rev``.
-
-    A point that doesn't exist is always written, so None (a new entity)
-    uses a filter that matches nothing: the write creates the entity, or is
-    skipped if someone else created it first.
-    """
-    if rev is None:
-        return Filter(must=[HasIdCondition(has_id=[])])
+def _revision_filter(rev: str) -> Filter:
+    """Matches the stored point only if it is still at revision ``rev``
+    (``""``: a point stored before revisions, which has none)."""
     if rev == "":
         return Filter(must=[IsEmptyCondition(is_empty=PayloadField(key="rev"))])
     return Filter(must=[FieldCondition(key="rev", match=MatchValue(value=rev))])

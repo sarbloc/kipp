@@ -141,7 +141,8 @@ def test_reindex_rebuilds_vector_and_search_text_without_touching_facts(client, 
                facts=[Fact(text="use qdrant", added="2026-11-01", source="t")])
     upsert_entity(client, e, emb.embed("stale"), domain="dev")
     upsert_entity(client, d, emb.embed("stale"), domain="dev")
-    upsert_entity(client, e, emb.embed("stale"), domain="shared")
+    upsert_entity(client, Entity(id=e.id, type=e.type, facts=list(e.facts)), emb.embed("stale"),
+                  domain="shared")
     client.set_payload(collection_name("dev", "entities"), {"search_text": "old"},
                        points=[entity_point_id("project:p")])
     before = get_entity(client, "project:p", domain="dev").facts

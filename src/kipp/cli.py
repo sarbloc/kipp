@@ -15,6 +15,7 @@ from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
     DOMAINS,
     WriteError,
+    WriteUnconfirmed,
     collection_name,
     collection_stats,
     count_events,
@@ -832,6 +833,11 @@ def import_cmd(file: str, domain: str):
                 client, embedder, entity.id, change, domain=d,
                 create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
             )
+        except WriteUnconfirmed as exc:
+            raise click.ClickException(
+                f"{exc} (import stopped; check {entity.id} before re-running: a re-run "
+                "would count its facts' hits again if this write did land)"
+            )
         except WriteError as exc:
             raise click.ClickException(f"{exc} (import stopped; re-run it to finish)")
 
@@ -880,6 +886,11 @@ def repair(domain: str, apply_changes: bool):
         if apply_changes and plan.moves:
             try:
                 rewritten = apply_repair(client, embedder, d, entities, plan, now)
+            except WriteUnconfirmed as exc:
+                raise click.ClickException(
+                    f"{exc}: stopped; a fact may be on both entities. Check it before "
+                    "re-running repair"
+                )
             except WriteError as exc:
                 raise click.ClickException(
                     f"{exc}: stopped before losing anything (a fact may be on both "

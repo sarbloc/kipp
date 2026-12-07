@@ -20,8 +20,9 @@ from typing import Protocol
 
 from qdrant_client import QdrantClient
 
-from kipp.facts import write_entity
+from kipp.client import WriteConflict
 from kipp.extract import parse_lead_tag
+from kipp.facts import write_entity
 from kipp.merge import drop_expired, find_duplicate, longer_lifetime
 from kipp.models import Entity, Fact
 
@@ -125,13 +126,15 @@ def apply_repair(
         _land(target, replace(move.fact, text=move.body, embedding=None), embedder, now)
         targets[target.id] = target
 
-    def write(entity: Entity) -> None:
+    def write(entity: Entity) -> bool:
         entity.last_updated = now.isoformat()
-        write_entity(client, entity, embedder, domain=domain, now=now)
+        return write_entity(client, entity, embedder, domain=domain, now=now)
 
     for target in targets.values():
         staged = replace(target, facts=target.facts + outgoing.get(target.id, []))
-        write(staged)
+        if not write(staged):
+            # Deleted since the plan: its incoming facts must stay on their sources.
+            raise WriteConflict(target.id, domain)
         # The final write follows our staged one.
         target.rev, target.revs, target.born = staged.rev, staged.revs, staged.born
     touched = {**targets, **{eid: by_id[eid] for eid in outgoing}}

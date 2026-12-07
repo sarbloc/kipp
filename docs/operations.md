@@ -69,14 +69,14 @@ confirm the write landed") instead of retrying, because replaying a write
 that did land would apply it twice. Check the entity with `kipp get` before
 writing again.
 
-This needs Qdrant server 1.16 or newer (conditional upserts). The bundled
+This needs Qdrant server 1.17 or newer (conditional writes). The bundled
 compose file runs 1.20. Entities written by older KIPP versions have no
 revision yet. Their first write takes one and they're guarded from then on.
 No migration is needed.
 
-Two gaps remain. A tool that writes Qdrant points directly, without the
-revision check, still overwrites. And an entity deleted between another
-writer's read and write comes back with that writer's copy, as it did before.
+One gap remains: a tool that writes Qdrant points directly, without the
+revision check, still overwrites. A write no longer re-creates an entity
+deleted since it was read.
 
 ## Housekeeping
 

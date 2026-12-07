@@ -406,3 +406,31 @@ def test_a_create_buried_past_the_history_still_counts_as_landed(client, embedde
     mcp_server.memory_store("person", "alice", "Lives in Leeds.")
     leeds = [f for f in get_entity(client, "person:alice").facts if f.text == "Lives in Leeds."]
     assert len(leeds) == 1 and not leeds[0].is_current
+
+
+def test_a_stale_write_does_not_recreate_a_deleted_entity(client, embedder):
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+    stale = get_entity(client, "person:alice")
+    delete_entity(client, "person:alice")
+    stale.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
+    assert write_entity(client, stale, embedder, now=NOW) is False
+    assert get_entity(client, "person:alice") is None
+    points, _ = client.scroll("facts", limit=10)
+    assert points == []  # no orphaned fact points either
+
+
+def test_repair_stops_before_stripping_facts_bound_for_a_deleted_target(client, embedder):
+    from kipp.client import scroll_entities
+    from kipp.repair import EXTRACT_SOURCE, apply_repair, plan_repair
+
+    alice = _entity("[person:bob] Plays chess.", "Lives in London.")
+    alice.facts[0].source = EXTRACT_SOURCE
+    write_entity(client, alice, embedder, now=NOW)
+    write_entity(client, _entity("Bob fact.", eid="person:bob"), embedder, now=NOW)
+    entities = scroll_entities(client)
+    plan = plan_repair(entities)
+    assert plan.moves
+    delete_entity(client, "person:bob")  # deleted after planning
+    with pytest.raises(WriteConflict):
+        apply_repair(client, embedder, "shared", entities, plan, NOW)
+    assert "[person:bob] Plays chess." in _texts(client)

@@ -136,7 +136,7 @@ def write_entity(
     *,
     domain: str = "shared",
     now: datetime | None = None,
-) -> None:
+) -> bool:
     """Persist ``entity``: its point (vector from ``build_vector_text``) and its fact points.
 
     Every write path goes through here so the fact index can't drift from the
@@ -153,9 +153,14 @@ def write_entity(
     they agree. A writer that lands after our last re-read syncs after it, so
     the index converges unless this loop runs out first, which is logged:
     the entity itself is stored, and ``kipp reindex`` repairs the index.
+
+    Returns False if the entity was deleted since it was read (nothing is
+    re-created), True otherwise.
     """
-    upsert_entity(client, entity, embedder.embed(build_vector_text(entity, now=now)), domain=domain)
+    if not upsert_entity(client, entity, embedder.embed(build_vector_text(entity, now=now)), domain=domain):
+        return False  # deleted meanwhile, fact points with it; indexing now would orphan them
     sync_until_stable(client, entity, embedder, domain=domain)
+    return True
 
 
 def update_entity(
