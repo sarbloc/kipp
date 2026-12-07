@@ -301,9 +301,9 @@ def upsert_entity(
     its revision is anywhere in the stored history (``revs``, carried forward
     by every write), not only if it is the latest. Otherwise a landed write
     would be retried and applied twice. When the history can't tell (the
-    point was deleted, or so many writes followed that both our revision and
-    the one we wrote on top of were evicted), ``WriteUnconfirmed`` is raised
-    instead, which nothing retries.
+    point was deleted, or recreated, or so many writes followed that both
+    our revision and the one we wrote on top of were evicted),
+    ``WriteUnconfirmed`` is raised instead, which nothing retries.
     """
     kind = "decisions" if entity.type == "decision" else "entities"
     coll = collection_name(domain, kind)
@@ -317,9 +317,13 @@ def upsert_entity(
         raise WriteUnconfirmed(entity.id, domain)  # deleted since: landed or not, unknown
     history = (stored[0].payload or {}).get("revs") or []
     if rev not in history:
-        # Skipped for sure if the revision we wrote on top of is still there
-        # (ours would follow it), or the history never filled (nothing evicted).
-        if entity.rev in history or len(history) < REV_HISTORY:
+        # Skipped for sure if the revision we wrote on top of is still there:
+        # ours would have followed it. Gone means it was evicted or the entity
+        # was deleted and recreated, either of which may have buried ours.
+        # A create (or a first write to a pre-revision entity) has no base to
+        # look for; its skip is the common case (someone created it first),
+        # and a retry merges into whatever is stored now.
+        if not entity.rev or entity.rev in history:
             raise WriteConflict(entity.id, domain)
         raise WriteUnconfirmed(entity.id, domain)
     entity.rev, entity.revs = rev, point.payload["revs"]

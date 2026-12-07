@@ -345,3 +345,26 @@ def test_a_skipped_write_is_a_conflict_even_with_a_full_history(client, embedder
     write_entity(client, entity, embedder, now=NOW)  # moves on past stale's revision
     with pytest.raises(WriteConflict):
         write_entity(client, stale, embedder, now=NOW)
+
+
+def test_a_write_whose_entity_is_recreated_before_its_read_back_is_unconfirmed(client, embedder, monkeypatch):
+    from kipp.client import WriteUnconfirmed
+
+    write_entity(client, _entity("Lives in London."), embedder, now=NOW)
+
+    def recreate():
+        delete_entity(client, "person:alice")
+        write_entity(client, _entity("Fresh start."), embedder, now=NOW)
+
+    _after_first_entity_upsert(client, monkeypatch, recreate)
+    calls = {"n": 0}
+
+    def change(entity):
+        calls["n"] += 1
+        entity.facts.append(Fact(text="Mine.", added="2026-11-02", source="a"))
+        return entity
+
+    with pytest.raises(WriteUnconfirmed):
+        update_entity(client, embedder, "person:alice", change, now=NOW)
+    assert calls["n"] == 1
+    assert _texts(client) == ["Fresh start."]
