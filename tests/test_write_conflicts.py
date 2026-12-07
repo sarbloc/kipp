@@ -695,3 +695,30 @@ def test_a_move_does_not_re_create_a_target_deleted_after_a_conflict(client, emb
                domain="shared", now=NOW)
     assert get_entity(client, "person:alice-hobbies") is None
     assert "Plays chess." in _texts(client)
+
+
+def test_a_source_retry_keeps_facts_whose_target_copy_went(client, embedder, monkeypatch):
+    import kipp.split as split_mod
+    from kipp.split import move_facts
+
+    write_entity(client, _entity("Lives in London.", "Plays chess."), embedder, now=NOW)
+    real, state = split_mod.write_entity, {"n": 0}
+
+    def source_conflict_then_target_deleted(client_, entity, *a, **kw):
+        if entity.id == "person:alice" and state["n"] == 0:
+            state["n"] += 1
+            other = get_entity(client_, entity.id)
+            write_entity(client_, other, embedder, now=NOW)  # wins the race...
+            try:
+                return real(client_, entity, *a, **kw)
+            finally:
+                delete_entity(client_, "person:alice-hobbies")  # ...then the target goes
+        return real(client_, entity, *a, **kw)
+
+    monkeypatch.setattr(split_mod, "write_entity", source_conflict_then_target_deleted)
+    result = move_facts(client, embedder, "person:alice", "person:alice-hobbies",
+                        ["Plays chess."], domain="shared", now=NOW)
+    assert state["n"] == 1
+    assert get_entity(client, "person:alice-hobbies") is None
+    assert "Plays chess." in _texts(client)  # its only copy now: kept
+    assert result.moved == [] and result.left == ["Plays chess."]

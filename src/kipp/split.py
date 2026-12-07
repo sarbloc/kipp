@@ -349,8 +349,9 @@ def _move(
                 domain, len(landed) - len(safe), len(landed),
             )
         if safe:
-            fresh = _drop_from_source(client, embedder, fresh, safe, target_id,
-                                      domain=domain, now=now)
+            fresh, safe, stored = _drop_from_source(client, embedder, fresh, safe, stored,
+                                                    target_id, domain=domain, now=now)
+            target = stored or Entity(id=target_id, type=target_type)
 
         landed = safe
 
@@ -370,30 +371,46 @@ def _move(
 
 def _drop_from_source(
     client: QdrantClient, embedder: EmbedderLike, source: Entity, moved: list[Fact],
-    target_id: str, *, domain: str, now: datetime,
-) -> Entity | None:
+    target: Entity | None, target_id: str, *, domain: str, now: datetime,
+) -> tuple[Entity | None, list[Fact], Entity | None]:
     """Write ``source`` without ``moved``, re-reading when another write got there first.
 
-    Returns the source as stored, or None if it was deleted meanwhile. If it
-    keeps changing, the moved facts stay on both entities: a re-run finishes.
+    Returns the source as stored (None if it was deleted meanwhile), the
+    facts dropped from it, and ``target`` as last read (None if deleted). Each retry re-reads the target too and drops only facts it
+    still holds, so a fact whose target copy went meanwhile stays on the
+    source. If the source keeps changing, the moved facts stay on both
+    entities: a re-run finishes.
     """
     fresh: Entity | None = source
-    for _ in range(MOVE_ATTEMPTS):
+    for attempt in range(MOVE_ATTEMPTS):
+        if attempt:
+            fresh = get_entity(client, source.id, domain=domain)
+            if fresh is None:
+                return None, moved, target
+            target = get_entity(client, target_id, domain=domain)
+            kept = _still_on(target, moved)
+            if len(kept) < len(moved):
+                log.warning(
+                    "move %s -> %s (%s): %d fact(s) left the target while retrying; "
+                    "they stay on the source", source.id, target_id, domain,
+                    len(moved) - len(kept),
+                )
+            moved = kept
+            if not moved:
+                return fresh, [], target
         fresh.facts = _without(fresh.facts, moved)
         fresh.last_updated = now.isoformat()
         try:
             write_entity(client, fresh, embedder, domain=domain, now=now)
-            return fresh
+            return fresh, moved, target
         except WriteConflict:
-            fresh = get_entity(client, source.id, domain=domain)
-            if fresh is None:
-                return None
+            pass
     log.warning(
         "move %s -> %s (%s): the source changed on each of %d attempts; the moved "
         "facts stay on both entities (run the move again)", source.id, target_id,
         domain, MOVE_ATTEMPTS,
     )
-    return get_entity(client, source.id, domain=domain)
+    return get_entity(client, source.id, domain=domain), [], target
 
 
 def _state(fact: Fact) -> tuple:
