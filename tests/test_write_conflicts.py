@@ -519,7 +519,7 @@ def test_an_import_stopped_by_a_conflict_says_how_far_it_got(cli_env, embedder, 
 
 
 @pytest.mark.parametrize("error", ["conflict", "unconfirmed"])
-def test_extraction_leaves_an_event_pending_on_a_write_error_and_carries_on(
+def test_extraction_handles_a_write_error_per_event_and_carries_on(
     client, embedder, monkeypatch, caplog, error,
 ):
     from kipp.client import WriteUnconfirmed, get_unextracted_events
@@ -537,10 +537,22 @@ def test_extraction_leaves_an_event_pending_on_a_write_error_and_carries_on(
         return real(client_, entity, *a, **kw)
 
     monkeypatch.setattr(facts_mod, "write_entity", fail_alice)
-    run_extraction(client, embedder, now=NOW)
-    assert [e["text"] for e in get_unextracted_events(client)] == ["[person:alice] Moved to Leeds."]
+    summary = run_extraction(client, embedder, now=NOW)
     assert "Plays chess." in _texts(client, "person:bob")
-    assert "left pending" in caplog.text
+    pending = [e["text"] for e in get_unextracted_events(client)]
+    if error == "conflict":
+        # Provably not applied: retried by the next run.
+        assert pending == ["[person:alice] Moved to Leeds."]
+        assert summary["unconfirmed_events"] == []
+        assert "left pending" in caplog.text
+    else:
+        # May have landed: set aside, never replayed (a replay could
+        # re-assert a fact superseded since), and reported.
+        assert pending == []
+        [event_id] = summary["unconfirmed_events"]
+        [point] = client.retrieve("events", ids=[event_id], with_payload=True)
+        assert point.payload["unconfirmed"] is True and not point.payload.get("resolved")
+        assert "set aside" in caplog.text
 
 
 def test_a_move_does_not_re_create_a_target_deleted_after_a_conflict(client, embedder, monkeypatch):

@@ -422,6 +422,10 @@ def memory_extract(
     extracted because >=1 matched, so its unmatched sentences are not separately
     surfaced. Acceptable for now.)
 
+    An event whose entity write couldn't be confirmed is set aside rather than
+    replayed: it's listed in ``unconfirmed_events``; check that entity with
+    memory_get and re-store the fact if it's missing.
+
     ``threshold`` is the cosine gate for a sentence→fact match, used only with
     ``match_untagged`` (default: the tuned MATCH_THRESHOLD).
     """

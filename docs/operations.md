@@ -64,10 +64,16 @@ Rarely, a write can't be confirmed. Between the write and its check, the
 entity was rewritten 16 or more times, deleted and re-created, or rewritten
 by an older KIPP (which doesn't track revisions). Two processes creating the
 same new entity at the same moment also land here: one of them gets the
-error. Upgrade every process sharing a store together. KIPP reports that ("could not
-confirm the write landed") instead of retrying, because replaying a write
-that did land would apply it twice. Check the entity with `kipp get` before
-writing again.
+error. KIPP reports that ("could not confirm the write landed") instead of
+retrying, because replaying a write that did land would apply it twice, or
+re-assert a fact superseded since. Check the entity with `kipp get` before
+writing again. Upgrade every process sharing a store together.
+
+Extraction handles both per event and carries on with the rest. An event
+whose write lost the race 8 times stays pending for the next run. An event
+whose write couldn't be confirmed is set aside: marked `unconfirmed` on the
+event, listed in the run summary (`unconfirmed_events`, and `UNCONFIRMED`
+lines from `kipp extract`), and never replayed automatically.
 
 This needs Qdrant server 1.17 or newer (conditional writes). The bundled
 compose file runs 1.20. Entities written by older KIPP versions have no

@@ -12,7 +12,9 @@ All notable changes to KIPP are recorded here. The format follows
   only the later write. Entity writes are now conditional on a per-entity
   revision, and a write that loses the race re-reads and re-applies its
   change. `kipp split-apply` and `memory_move` retry too; `kipp repair`
-  stops rather than overwrite (re-run it).
+  stops rather than overwrite (re-run it). Extraction sets aside an event
+  whose write it can't confirm (`unconfirmed_events` in its summary) rather
+  than replay it.
   A write also no longer re-creates an entity deleted since it was read.
   Requires Qdrant server 1.17+ and `qdrant-client>=1.20`. Existing entities
   need no migration.

@@ -623,6 +623,20 @@ def mark_event_extracted(
     )
 
 
+def mark_event_unconfirmed(client: QdrantClient, event_id: str, *, domain: str = "shared") -> None:
+    """Take an event out of the extraction queue without marking it resolved.
+
+    For an event whose write couldn't be confirmed (``WriteUnconfirmed``):
+    replaying it could re-assert a fact superseded since, so it's left for a
+    person to check. ``unconfirmed`` marks it; it expires with other events.
+    """
+    client.set_payload(
+        collection_name=collection_name(domain, "events"),
+        payload={"extracted": True, "unconfirmed": True},
+        points=[event_id],
+    )
+
+
 def collection_stats(client: QdrantClient) -> dict[str, dict]:
     """Get point counts and metadata for every (domain, kind) collection."""
     stats: dict[str, dict] = {}

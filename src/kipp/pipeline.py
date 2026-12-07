@@ -27,9 +27,11 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from kipp.client import (
-    WriteError,
+    WriteConflict,
+    WriteUnconfirmed,
     get_unextracted_events,
     mark_event_extracted,
+    mark_event_unconfirmed,
     scroll_entities,
 )
 from kipp.extract import (
@@ -57,6 +59,7 @@ def _empty_summary() -> dict[str, Any]:
         "unmatched": 0,
         "matched_events": 0,
         "unmatched_samples": [],
+        "unconfirmed_events": [],
     }
 
 
@@ -113,6 +116,7 @@ def run_extraction(
     total_matched = 0
     total_unmatched = 0
     matched_event_ids: set[str] = set()
+    unconfirmed_ids: set[str] = set()
     unmatched_samples: list[str] = []
     total_batches = (len(events) + batch_size - 1) // batch_size
 
@@ -128,6 +132,7 @@ def run_extraction(
         # with the result, so its embeddings carry over to later matches.
         enriched: set[str] = set()
         skipped: set[str] = set()
+        unconfirmed: set[str] = set()
         for (sentence, entity), event_id in zip(result.matched, result.matched_events):
             def change(fresh: Entity, entity: Entity = entity, sentence: str = sentence) -> Entity:
                 _reuse_embeddings(fresh, entity)
@@ -138,13 +143,16 @@ def run_extraction(
 
             try:
                 merged = update_entity(client, embedder, entity.id, change, domain=domain, now=now)
-            except WriteError as exc:
-                # Leave the event pending and carry on with the rest. An
-                # unconfirmed write was most likely skipped (a pre-revision
-                # entity's first write lost to another writer); in the rare
-                # case it landed, the re-run adds one to the fact's hit count.
+            except WriteConflict as exc:
+                # Provably not applied: leave the event pending, carry on.
                 log.warning("extract: event %s left pending: %s", event_id, exc)
                 skipped.add(event_id)
+                continue
+            except WriteUnconfirmed as exc:
+                # May have landed. Replaying it could re-assert a fact
+                # superseded since, so it's set aside for a person to check.
+                log.warning("extract: event %s set aside, check it: %s", event_id, exc)
+                unconfirmed.add(event_id)
                 continue
             if merged is not None:  # None: deleted since the run started; not resurrected
                 entity.facts = merged.facts
@@ -154,7 +162,10 @@ def run_extraction(
         # An event with any sentence skipped stays pending as a whole: a
         # re-run after the entity is recreated lands the rest (merge dedups
         # the sentences that did land).
-        enriched -= skipped
+        enriched -= skipped | unconfirmed
+        for event_id in unconfirmed:
+            mark_event_unconfirmed(client, event_id, domain=domain)
+        unconfirmed_ids |= unconfirmed
 
         # Mark extracted ONLY events that enriched an entity, per batch, so a
         # kill mid-run preserves completed batches. Fully-unmatched events stay
@@ -190,6 +201,7 @@ def run_extraction(
         "unmatched": total_unmatched,
         "matched_events": len(matched_event_ids),
         "unmatched_samples": unmatched_samples,
+        "unconfirmed_events": sorted(unconfirmed_ids),
     }
 
 

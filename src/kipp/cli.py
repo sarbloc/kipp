@@ -434,6 +434,8 @@ def extract(
     click.echo(f"  {summary['unmatched']} unmatched sentences")
     for s in summary["unmatched_samples"]:
         click.echo(f"  UNMATCHED: \"{s}\"")
+    for event_id in summary["unconfirmed_events"]:
+        click.echo(f"  UNCONFIRMED: event {event_id} may not have landed; check its entity", err=True)
 
 
 @main.command(name="dismiss")

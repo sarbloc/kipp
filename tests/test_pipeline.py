@@ -72,6 +72,7 @@ def test_empty_events_returns_zero_summary(store, embedder):
         "unmatched": 0,
         "matched_events": 0,
         "unmatched_samples": [],
+        "unconfirmed_events": [],
     }
 
 
