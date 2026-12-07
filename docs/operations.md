@@ -255,8 +255,8 @@ them. A failed run leaves nothing under a stamp name, so every stamp directory
 is a complete backup.
 
 The backups sit on the same disk as the data. They cover a bad migration or an
-accidental delete, not a dead drive. Copy the directory elsewhere if you need
-that.
+accidental delete, not a dead drive. To copy them elsewhere, see
+[Off-machine copies](#off-machine-copies).
 
 To restore one collection, replacing its contents:
 
@@ -295,6 +295,53 @@ systemctl --user list-timers 'kipp-*'
   unless you enable lingering: `loginctl enable-linger "$USER"`.
 
 On macOS, run the same two commands from `launchd` or `cron`.
+
+### Off-machine copies
+
+`kipp backup` writes to the same disk as the data. To survive a dead drive,
+copy each backup somewhere else. [rclone](https://rclone.org) does this for
+Google Drive, S3, Backblaze B2, Dropbox, an SFTP host and about 70 other
+backends. It's a separate install, not a KIPP dependency.
+
+1. Create a remote with `rclone config`. These steps call it `offsite`. A
+   backup holds everything in memory as plain data, so keep the remote
+   private, and consider wrapping it in an rclone
+   [`crypt`](https://rclone.org/crypt/) remote so it's encrypted before it
+   leaves the machine.
+2. Copy after each successful backup with a drop-in on the backup unit:
+
+   ```bash
+   systemctl --user edit kipp-backup.service
+   ```
+
+   ```ini
+   [Service]
+   ExecStartPost=/usr/bin/rclone copy %h/backups/qdrant offsite:kipp-backups --exclude ".partial-*/**"
+   ```
+
+   `ExecStartPost` only runs when `kipp backup` succeeded, so only complete
+   backups are copied. Check the path with `command -v rclone`.
+3. `rclone copy` never deletes, so old backups pile up on the remote, where
+   the local `--keep` doesn't reach. Prune them with a second line, here
+   keeping 30 days:
+
+   ```ini
+   ExecStartPost=/usr/bin/rclone delete offsite:kipp-backups --min-age 30d
+   ExecStartPost=/usr/bin/rclone rmdirs offsite:kipp-backups --leave-root
+   ```
+
+Without systemd, the same from cron:
+
+```cron
+45 4 * * * $HOME/.local/bin/kipp backup && /usr/bin/rclone copy $HOME/backups/qdrant offsite:kipp-backups --exclude ".partial-*/**"
+```
+
+To restore from the remote, copy one backup back, then restore it as
+described in [Backup and restore](#backup-and-restore):
+
+```bash
+rclone copy offsite:kipp-backups/<stamp> ~/backups/qdrant/<stamp>
+```
 
 ### Moving from entity-memory units
 
