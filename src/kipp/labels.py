@@ -21,10 +21,12 @@ from kipp.client import (
     get_entity,
     get_event,
     get_unextracted_events,
+    mark_events_sensitive,
     scroll_entities,
     set_event_label,
+    unextracted_event_ids_by,
 )
-from kipp.facts import EmbedderLike, update_entity
+from kipp.facts import EmbedderLike, sync_until_stable, update_entity
 from kipp.locks import domain_lock
 from kipp.models import Entity
 
@@ -127,6 +129,11 @@ def apply_labels(
         if apply:
             with domain_lock(domain):
                 written = update_entity(client, embedder, entity_id, change, domain=domain)
+                if any(state == "already" for _, state in outcome) and written is None:
+                    # An earlier run may have stopped between the entity and its search points.
+                    stored = get_entity(client, entity_id, domain=domain)
+                    if stored is not None:
+                        sync_until_stable(client, stored, embedder, domain=domain)
             if written is None:  # nothing to write, or deleted while writing
                 outcome = [(e, "not found" if s == "write" else s) for e, s in outcome]
         else:
@@ -149,8 +156,18 @@ def apply_labels(
                 state = _event_state(client, e)
                 if state == "write":
                     raise RuntimeError(f"event {e['event']} could not be labelled")
+            if e["sensitive"] and state in ("write", "already"):
+                _mark_other_versions(client, e)
         _count(result, e, state)
     return result
+
+
+def _mark_other_versions(client: QdrantClient, entry: dict[str, Any]) -> None:
+    """Mark the other waiting versions of a captured turn: an interrupted flush leaves two."""
+    turn = (get_event(client, entry["event"], domain=entry["domain"]) or {}).get("turn_id")
+    if turn:
+        waiting = unextracted_event_ids_by(client, "turn_id", [turn], domain=entry["domain"])
+        mark_events_sensitive(client, [eid for eid, _ in waiting], domain=entry["domain"])
 
 
 def _event_state(client: QdrantClient, entry: dict[str, Any]) -> str:

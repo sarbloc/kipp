@@ -43,11 +43,12 @@ import warnings
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct, SnapshotPriority
 
-from kipp.access import label_field
+from kipp.access import label_field, label_of, stricter
 from kipp.client import (
     collection_name,
     ensure_collections,
     get_client,
+    get_event,
     point_to_entity,
     scroll_entities,
 )
@@ -143,11 +144,14 @@ def has_body(fact: Fact) -> bool:
 
 
 def event_point(
-    domain: str, entity: Entity, fact: Fact, vector: list[float], now: datetime,
+    client: QdrantClient, domain: str, entity: Entity, fact: Fact, vector: list[float], now: datetime,
 ) -> PointStruct:
     latest = now - timedelta(hours=25)
     ts = min(datetime.fromisoformat(fact.added), latest)
     eid = str(uuid.uuid5(NS, f"{domain}|{entity.id}|{fact.added}|{fact.text}"))
+    # A re-run after a crash writes over the first run's event; keep a mark set since.
+    earlier = get_event(client, eid, domain=domain)
+    label = fact.sensitive if earlier is None else stricter(fact.sensitive, label_of(earlier))
     return PointStruct(id=eid, vector=vector, payload={
         "text": fact.text,
         "timestamp": ts.isoformat(),
@@ -157,7 +161,7 @@ def event_point(
         "expires": (now + timedelta(days=REQUEUE_TTL_DAYS)).isoformat(),
         "requeued_from": entity.id,
         "original_added": fact.added,
-        **label_field(fact.sensitive),
+        **label_field(label),
     })
 
 
@@ -198,7 +202,7 @@ def main() -> None:
             for entity, out in plan:
                 keep = [f for f in out if has_body(f)]
                 vectors = embedder.embed_batch([f.text for f in keep]) if keep else []
-                points = [event_point(domain, entity, f, v, now) for f, v in zip(keep, vectors)]
+                points = [event_point(client, domain, entity, f, v, now) for f, v in zip(keep, vectors)]
                 for i in range(0, len(points), 100):
                     client.upsert(events, points=points[i:i + 100])
                 leaving = {id(f) for f in out}

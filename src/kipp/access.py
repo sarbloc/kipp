@@ -23,7 +23,14 @@ from dataclasses import replace
 from enum import Enum
 from typing import Any, Optional
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue
+from qdrant_client.models import (
+    Condition,
+    FieldCondition,
+    Filter,
+    IsEmptyCondition,
+    MatchValue,
+    PayloadField,
+)
 
 from kipp.models import Entity, Fact
 
@@ -77,12 +84,13 @@ class Access(Enum):
         if self is Access.ALL:
             return flt
         flt = flt.model_copy() if flt is not None else Filter()
+        # Says what's allowed, not what isn't: as in ``label_of``, a value that
+        # isn't a label is hidden.
+        allowed: Condition = FieldCondition(key="sensitive", match=MatchValue(value=False))
         if self is Access.HIDE_SENSITIVE:
-            flt.must_not = [*(flt.must_not or []),
-                            FieldCondition(key="sensitive", match=MatchValue(value=True))]
-        else:
-            flt.must = [*(flt.must or []),
-                        FieldCondition(key="sensitive", match=MatchValue(value=False))]
+            unlabelled = IsEmptyCondition(is_empty=PayloadField(key="sensitive"))
+            allowed = Filter(should=[unlabelled, allowed])
+        flt.must = [*(flt.must or []), allowed]
         return flt
 
 

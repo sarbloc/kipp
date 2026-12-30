@@ -565,6 +565,50 @@ def test_label_apply_waits_for_extraction_and_refuses_what_it_processed(mcp_env,
     assert "sensitive" not in get_event(mcp_env, event, domain="shared")
 
 
+def test_labelling_a_turn_reaches_the_version_an_interrupted_flush_left(mcp_env, embedder):  # noqa: F811
+    versions = {}
+    for text in ("Bo resigned.", "Bo resigned. He is moving.", "Bo is fine."):
+        versions[text] = mcp_server.memory_event(text)["id"]
+    first, second, cleared = versions.values()
+    mcp_env.set_payload("events", {"turn_id": "t1"}, points=[first, second, cleared])
+    assert set_event_label(mcp_env, cleared, False, was=None, domain="shared")
+    plan = {"entries": [{"domain": "shared", "event": first, "text": "Bo resigned.",
+                         "label": None, "sensitive": True}]}
+    apply_labels(mcp_env, embedder, plan, apply=True)
+    assert [get_event(mcp_env, e, domain="shared")["sensitive"] for e in versions.values()] == [True, True, False]
+
+
+def test_label_apply_again_finishes_an_interrupted_one(mcp_env, embedder, monkeypatch):  # noqa: F811
+    mcp_server.memory_store("person", "bo", "Bo is ill")
+    plan = {"entries": [{"domain": "shared", "entity": "person:bo", "text": "Bo is ill",
+                         "label": None, "sensitive": True}]}
+
+    def boom(*a, **k):
+        raise RuntimeError("stopped")
+
+    with monkeypatch.context() as m, pytest.raises(RuntimeError):
+        m.setattr(facts_mod, "sync_fact_points", boom)
+        apply_labels(mcp_env, embedder, plan, apply=True)
+
+    def point_labels():
+        return [p.payload.get("sensitive") for p in mcp_env.scroll("facts")[0]]
+
+    assert _labels(mcp_env) == {"Bo is ill": True} and point_labels() == [None]
+    assert apply_labels(mcp_env, embedder, plan, apply=True).already == 1
+    assert point_labels() == [True]
+
+
+@pytest.mark.parametrize("access", [Access.HIDE_SENSITIVE, Access.ONLY_CLEARED])
+def test_an_unreadable_label_is_not_counted(access, mcp_env):  # noqa: F811
+    event = mcp_server.memory_event("Bo resigned.")["id"]
+    mcp_env.set_payload("events", {"sensitive": "true"}, points=[event])
+    token = mcp_server._access.set(access)
+    try:
+        assert mcp_server.memory_stats()["events"]["points"] == 0
+    finally:
+        mcp_server._access.reset(token)
+
+
 def _restricted_resolve(event):
     token = mcp_server._access.set(Access.HIDE_SENSITIVE)
     try:

@@ -167,8 +167,10 @@ rm labels.json
 - **Changed since.** An entry is skipped, and reported, if its fact was
   labelled, or its event turned into facts, after the plan was made. Make
   another plan at the end to catch anything stored in the meantime, and
-  after an extraction that was cut off: it can leave facts whose event is
-  still waiting, and labelling the event doesn't label those.
+  after an extraction, move or repair that was cut off: it can leave a second
+  copy of a text, and labelling one copy doesn't label the other. The new plan
+  lists it.
+- **If `label-apply` is cut off,** run it again with the same file.
 
 An update that `supersedes` a sensitive fact is sensitive too, unless it says
 otherwise. Facts take the label of the event they came from. Captured

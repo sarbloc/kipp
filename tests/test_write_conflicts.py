@@ -757,7 +757,11 @@ def test_the_requeue_script_replays_repair_on_snapshot_entities(client, embedder
     # Absorbed into bob's matching fact; before the fix every replay write was a stale update.
     assert mod.repair_absorbers(snapshot, embedder, NOW) == {("person:bob", "Plays chess.", "2026-11-01")}
 
-    fact = bob.facts[0]
-    assert "sensitive" not in mod.event_point("shared", bob, fact, [0.0], NOW).payload
-    fact.sensitive = True
-    assert mod.event_point("shared", bob, fact, [0.0], NOW).payload["sensitive"] is True
+    fact, vector = bob.facts[0], embedder.embed("probe")
+    point = mod.event_point(client, "shared", bob, fact, vector, NOW)
+    assert "sensitive" not in point.payload
+    client.upsert("events", points=[point])
+    client.set_payload("events", {"sensitive": True}, points=[point.id])  # marked between two runs
+    assert mod.event_point(client, "shared", bob, fact, vector, NOW).payload["sensitive"] is True
+    fact.sensitive, fact.text = True, "Plays chess often."
+    assert mod.event_point(client, "shared", bob, fact, vector, NOW).payload["sensitive"] is True
