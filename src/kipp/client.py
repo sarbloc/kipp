@@ -547,10 +547,14 @@ def sensitive_turns(client: QdrantClient, turn_ids: list[str], *, domain: str) -
 
 
 def mark_events_sensitive(client: QdrantClient, event_ids: list[str], *, domain: str) -> None:
+    """Mark events sensitive, except any labelled as fine to share."""
     if event_ids:
         client.set_payload(
-            collection_name=collection_name(domain, "events"),
-            payload={"sensitive": True}, points=event_ids,
+            collection_name=collection_name(domain, "events"), payload={"sensitive": True},
+            points=Filter(
+                must=[HasIdCondition(has_id=event_ids)],
+                must_not=[FieldCondition(key="sensitive", match=MatchValue(value=False))],
+            ),
         )
 
 

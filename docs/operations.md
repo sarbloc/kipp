@@ -166,7 +166,9 @@ rm labels.json
   `kipp label-plan --include-labelled` and set `"sensitive": false`.
 - **Changed since.** An entry is skipped, and reported, if its fact was
   labelled, or its event turned into facts, after the plan was made. Make
-  another plan at the end to catch anything stored in the meantime.
+  another plan at the end to catch anything stored in the meantime, and
+  after an extraction that was cut off: it can leave facts whose event is
+  still waiting, and labelling the event doesn't label those.
 
 An update that `supersedes` a sensitive fact is sensitive too, unless it says
 otherwise. Facts take the label of the event they came from. Captured

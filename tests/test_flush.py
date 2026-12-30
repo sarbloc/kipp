@@ -244,7 +244,10 @@ def test_a_failed_retirement_is_finished_by_the_next_flush(cli_env, embedder, mo
     assert left["text"] == V2
 
 
-def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(cli_env, embedder, monkeypatch):
+@pytest.mark.parametrize("old_version_resolved", [False, True])
+def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(
+    cli_env, embedder, monkeypatch, old_version_resolved,
+):
     spool(rec(1, V1))
     flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
     spool(rec(1, V2))
@@ -256,6 +259,8 @@ def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(cli_env, 
         m.setattr(flush, "mark_events_superseded", boom)
         flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
     assert set_event_label(cli_env, version_id(rec(1)["id"], V1), True, was=None, domain="shared")
+    if old_version_resolved:
+        mark_event_extracted(cli_env, version_id(rec(1)["id"], V1))
 
     flush_spool(cli_env, no_embedder, now=NOW)
 

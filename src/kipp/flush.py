@@ -187,11 +187,9 @@ class _Writer:
         current = set(ids.values())
         older = unextracted_event_ids_by(self._client, "turn_id", list(ids), domain=domain)
         superseded = {eid: ids[tid] for eid, tid in older if eid not in current and tid in ids}
-        # The versions that become current without being written above: requeued
-        # ones, and one an interrupted flush wrote before its turn was marked.
-        # An unchanged turn is neither, so clearing it by hand sticks.
-        kept = set(revived) | set(superseded.values())
-        mark_events_sensitive(self._client, sorted({ids[t] for t in marked} & kept), domain=domain)
+        # Those not written above too: a requeued version, or one an interrupted
+        # flush wrote before its turn was marked. One cleared by hand stays so.
+        mark_events_sensitive(self._client, sorted(ids[t] for t in marked), domain=domain)
         # The current versions are queued first, then the others retired: a
         # failure in between leaves both queued (a duplicate to consolidate),
         # never neither.
