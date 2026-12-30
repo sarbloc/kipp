@@ -168,6 +168,17 @@ def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder):
     assert "sensitive" not in event(cli_env, rec(2))
 
 
+@pytest.mark.parametrize("broken", ["true", [], [False]])
+def test_a_turn_with_a_broken_label_counts_as_sensitive_as_it_changes(cli_env, embedder, broken):
+    spool(rec(1, V1))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    cli_env.set_payload("events", {"sensitive": broken}, points=[version_id(rec(1)["id"], V1)])
+
+    spool(rec(1, V2))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
+
+
 def test_resolving_a_version_read_before_an_update_leaves_the_update_queued(cli_env, embedder):
     spool(rec(1, V1))
     flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)

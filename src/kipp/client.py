@@ -531,17 +531,15 @@ def set_event_label(
 
 def sensitive_turns(client: QdrantClient, turn_ids: list[str], *, domain: str) -> set[str]:
     """Which of these captured turns have a version marked sensitive."""
-    flt = Filter(must=[
-        FieldCondition(key="turn_id", match=MatchAny(any=turn_ids)),
-        FieldCondition(key="sensitive", match=MatchValue(value=True)),
-    ])
+    # Labels are read, not filtered on: a filter for ``True`` misses a broken label.
+    flt = Filter(must=[FieldCondition(key="turn_id", match=MatchAny(any=turn_ids))])
     found, offset = set(), None
     while True:
         points, offset = client.scroll(
             collection_name=collection_name(domain, "events"), scroll_filter=flt,
-            limit=256, offset=offset, with_payload=["turn_id"], with_vectors=False,
+            limit=256, offset=offset, with_payload=["turn_id", "sensitive"], with_vectors=False,
         )
-        found |= {(p.payload or {})["turn_id"] for p in points}
+        found |= {p.payload["turn_id"] for p in points if p.payload and label_of(p.payload) is True}
         if offset is None:
             return found
 
