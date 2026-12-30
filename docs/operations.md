@@ -102,6 +102,8 @@ kipp oversized               # list entities over 30 current facts, all domains
 kipp overlaps                # list entities that cover the same ground, all domains
 kipp split-plan ID -o p.json # group an entity's facts into topic entities
 kipp split-apply p.json      # move them (dry run; --apply to write)
+kipp label-plan -o p.json    # list facts with no sensitive label, to be sorted
+kipp label-apply p.json      # label them (dry run; --apply to write)
 kipp compact                 # lossy: delete all but each entity's top 20 facts
 kipp stats                   # point count for every collection, plus the capture backlog
 kipp reindex                 # rebuild search vectors and fact points from stored facts
@@ -139,6 +141,42 @@ returns an `oversized` note and `kipp store` prints one: split it into topic
 entities named `<id>-<topic>` (`person:alice-health`, `person:alice-career`).
 Superseded facts don't count towards the 30. `kipp oversized` lists every
 entity over the line.
+
+### Labelling sensitive facts
+
+`kipp mcp --hide-sensitive` hides facts marked sensitive, and `--only-cleared`
+shows only facts marked fine to share. Facts stored before you started
+labelling have no label: the first shows them, the second doesn't. To sort
+them:
+
+```bash
+kipp backup
+kipp label-plan -o labels.json       # every fact and waiting event with no label
+# edit labels.json: set "sensitive" to true or false, or leave it null
+kipp label-apply labels.json         # dry run
+kipp label-apply labels.json --apply
+rm labels.json
+```
+
+- **Restart every running `kipp mcp` first.** One started before labels
+  existed drops them when it rewrites an entity.
+- **The file holds the full text of your memory.** It's created readable by
+  you only. Delete it when you're done.
+- **Clearing a mark.** Storing a sensitive fact again never clears it. Use
+  `kipp label-plan --include-labelled` and set `"sensitive": false`.
+- **Changed since.** An entry is skipped, and reported, if its fact was
+  labelled, or its event turned into facts, after the plan was made. Make
+  another plan at the end to catch anything stored in the meantime, and
+  after an extraction, move or repair that was cut off: it can leave a second
+  copy of a text, and labelling one copy doesn't label the other. The new plan
+  lists it.
+- **If `label-apply` is cut off,** run it again with the same file.
+
+An update that `supersedes` a sensitive fact is sensitive too, unless it says
+otherwise. Facts take the label of the event they came from. Captured
+conversation turns start with no label; one marked sensitive stays so as the
+turn grows. When it expires, its text is deleted and a marker without text
+stays, so the turn is still sensitive if its session is resumed. Backups, exports and imports keep labels.
 
 ### Splitting an entity
 

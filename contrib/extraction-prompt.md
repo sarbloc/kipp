@@ -39,6 +39,9 @@ For each domain:
         create a new one, pass `parent` with the entity's full id.
       - When a fact replaces an older one ("moved to Berlin" after "lives in
         London"), pass `supersedes` with the old fact's exact text.
+      - If the event has `"sensitive": true`, pass `sensitive: true`. Pass it
+        too for health, money and private details about people, whatever the
+        event says. Never pass `sensitive: false` unless the event has it.
    d. Call memory_event_resolve({ event_id, domain, created_entity_id }) for
       every event in the group, with the entity id you wrote to. Omit
       created_entity_id to dismiss an event that is not worth keeping.

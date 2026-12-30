@@ -10,8 +10,14 @@ from click.testing import CliRunner
 
 import kipp.cli as cli_mod
 from kipp import capture, flush
-from kipp.client import collection_name, get_unextracted_events, mark_event_extracted
+from kipp.client import (
+    collection_name,
+    get_unextracted_events,
+    mark_event_extracted,
+    set_event_label,
+)
 from kipp.flush import flush_spool, naive_utc, version_id
+from kipp.maintenance import expire_events
 
 NOW = datetime(2026, 11, 28, 8, 0, 0)
 
@@ -143,6 +149,36 @@ def test_changed_turn_retires_the_unconsolidated_older_version(cli_env, embedder
     assert queued == {version_id(rec(1)["id"], V2), version_id(rec(2)["id"], rec(2)["text"])}
 
 
+def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder):
+    def flushed(text):
+        spool(rec(1, text), rec(2))
+        flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+        return event(cli_env, rec(1, text)).get("sensitive", "absent")
+
+    def label(text, sensitive, was):
+        assert set_event_label(cli_env, version_id(rec(1)["id"], text), sensitive, was=was, domain="shared")
+
+    assert flushed(V1) == "absent"
+    label(V1, True, None)
+    assert flushed(V2) is True
+    assert flushed(V2 + " and more") is True
+    assert flushed(V1) is True  # rewound
+    label(V1, False, True)
+    assert flushed(V1) is False  # cleared by hand; an unchanged turn doesn't undo that
+    assert "sensitive" not in event(cli_env, rec(2))
+
+
+@pytest.mark.parametrize("broken", ["true", [], [False]])
+def test_a_turn_with_a_broken_label_counts_as_sensitive_as_it_changes(cli_env, embedder, broken):
+    spool(rec(1, V1))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    cli_env.set_payload("events", {"sensitive": broken}, points=[version_id(rec(1)["id"], V1)])
+
+    spool(rec(1, V2))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
+
+
 def test_resolving_a_version_read_before_an_update_leaves_the_update_queued(cli_env, embedder):
     spool(rec(1, V1))
     flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
@@ -218,6 +254,54 @@ def test_a_failed_retirement_is_finished_by_the_next_flush(cli_env, embedder, mo
     assert (r.unchanged, r.superseded) == (1, 1)
     (left,) = get_unextracted_events(cli_env)
     assert left["text"] == V2
+
+
+@pytest.mark.parametrize("old_version_resolved", [False, True])
+def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(
+    cli_env, embedder, monkeypatch, old_version_resolved,
+):
+    spool(rec(1, V1))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    spool(rec(1, V2))
+
+    def boom(*a, **k):
+        raise RuntimeError("qdrant went away")
+
+    with monkeypatch.context() as m, pytest.raises(RuntimeError):
+        m.setattr(flush, "mark_events_superseded", boom)
+        flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    assert set_event_label(cli_env, version_id(rec(1)["id"], V1), True, was=None, domain="shared")
+    if old_version_resolved:
+        mark_event_extracted(cli_env, version_id(rec(1)["id"], V1))
+
+    flush_spool(cli_env, no_embedder, now=NOW)
+
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
+
+
+def test_a_marked_turn_stays_so_after_it_expired(cli_env, embedder):
+    def flushed(text):
+        spool(rec(1, text), rec(2))
+        return flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+
+    flushed(V1)
+    eid = version_id(rec(1)["id"], V1)
+    assert set_event_label(cli_env, eid, True, was=None, domain="shared")
+    vector = cli_env.retrieve("events", [eid], with_vectors=True)[0].vector
+
+    assert expire_events(cli_env, "shared", NOW + timedelta(days=31)) == 2
+    assert expire_events(cli_env, "shared", NOW + timedelta(days=99)) == 0
+
+    (left,) = cli_env.scroll("events", with_vectors=True)[0]  # the unmarked turn is gone
+    assert left.payload == {"turn_id": rec(1)["id"], "sensitive": True, "extracted": True}
+    assert left.vector != vector and get_unextracted_events(cli_env) == []
+
+    # The session is resumed: the same turn again, then longer.
+    assert flushed(V1).written == 1  # only the other turn
+    assert "text" not in event(cli_env, rec(1, V1))
+    flushed(V2)
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
+    assert "sensitive" not in event(cli_env, rec(2))
 
 
 def test_empty_or_missing_spool_never_loads_the_model(cli_env):

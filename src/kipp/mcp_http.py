@@ -19,6 +19,8 @@ from typing import Any
 
 from mcp.server.transport_security import TransportSecuritySettings
 
+from kipp.access import Access
+
 TOKEN_ENV = "KIPP_MCP_TOKEN"
 MIN_TOKEN_LENGTH = 32
 DEFAULT_HOST = "127.0.0.1"
@@ -203,13 +205,17 @@ async def _unauthorized(send: Any, *, supplied: bool) -> None:
 
 def build_app(
     token: str | None, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT,
-    allowed_hosts: list[str] | None = None,
+    allowed_hosts: list[str] | None = None, access: Access = Access.ALL,
 ) -> ASGIApp:
-    """The ASGI app serving the KIPP tools at ``PATH``. Raises ConfigError on bad options."""
+    """The ASGI app serving the KIPP tools at ``PATH``. Raises ConfigError on bad options.
+
+    ``access`` applies to every client of this server: there's one token.
+    """
     from kipp.mcp_server import build_server
 
     server = build_server(
         threaded=True,
+        access=access,
         host=host,
         port=port,
         streamable_http_path=PATH,

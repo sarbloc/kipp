@@ -27,6 +27,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    HasIdCondition,
     IsEmptyCondition,
     MatchAny,
     MatchValue,
@@ -49,6 +50,7 @@ from kipp.config import (  # noqa: F401
     _xdg_config_home,
     load_config,
 )
+from kipp.access import Access, label_field, label_of
 from kipp.models import Entity, Event, Fact
 
 COLLECTION_KINDS = ["entities", "events", "decisions", "facts"]
@@ -217,6 +219,7 @@ def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None)
                 "valid_from": f.valid_from,
                 "superseded_at": f.superseded_at,
                 "superseded_by": f.superseded_by,
+                **label_field(f.sensitive),
             }
             for f in entity.facts
         ],
@@ -253,6 +256,7 @@ def point_to_entity(point) -> Entity:
             valid_from=f.get("valid_from"),
             superseded_at=f.get("superseded_at"),
             superseded_by=f.get("superseded_by"),
+            sensitive=label_of(f),
         )
         for f in p.get("facts", [])
     ]
@@ -466,6 +470,7 @@ def store_event(
     session_id: str | None = None,
     profile: str | None = None,
     trigger_source: str | None = None,
+    sensitive: bool | None = None,
 ) -> None:
     """Store a raw event in the events collection of the given domain.
 
@@ -480,6 +485,7 @@ def store_event(
         "agent": agent,
         "extracted": False,
         "expires": expires,
+        **label_field(sensitive),
     }
     if run_id is not None:
         payload["run_id"] = run_id
@@ -492,6 +498,80 @@ def store_event(
 
     point = PointStruct(id=event_id, vector=vector, payload=payload)
     client.upsert(collection_name=collection_name(domain, "events"), points=[point])
+
+
+def get_event(client: QdrantClient, event_id: str, *, domain: str) -> dict | None:
+    """One event's payload, or None if it isn't there."""
+    points = client.retrieve(
+        collection_name=collection_name(domain, "events"), ids=[event_id], with_payload=True,
+    )
+    return dict(points[0].payload or {}) if points else None
+
+
+def set_event_label(
+    client: QdrantClient, event_id: str, sensitive: bool, *, was: bool | None, domain: str,
+) -> bool:
+    """Label a waiting event, only if its label is still ``was``. Returns whether it has the new one.
+
+    An event that left the queue isn't labelled: its text is in facts by now
+    (or in a newer version of the captured turn), which this wouldn't reach.
+    """
+    label = (IsEmptyCondition(is_empty=PayloadField(key="sensitive")) if was is None
+             else FieldCondition(key="sensitive", match=MatchValue(value=was)))
+    client.set_payload(
+        collection_name=collection_name(domain, "events"), payload={"sensitive": sensitive},
+        points=Filter(must=[
+            HasIdCondition(has_id=[event_id]), label,
+            FieldCondition(key="extracted", match=MatchValue(value=False)),
+        ]),
+    )
+    event = get_event(client, event_id, domain=domain)
+    return event is not None and event.get("sensitive") is sensitive
+
+
+def sensitive_turns(client: QdrantClient, turn_ids: list[str], *, domain: str) -> set[str]:
+    """Which of these captured turns have a version marked sensitive."""
+    # Labels are read, not filtered on: a filter for ``True`` misses a broken label.
+    flt = Filter(must=[FieldCondition(key="turn_id", match=MatchAny(any=turn_ids))])
+    found, offset = set(), None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name(domain, "events"), scroll_filter=flt,
+            limit=256, offset=offset, with_payload=["turn_id", "sensitive"], with_vectors=False,
+        )
+        found |= {p.payload["turn_id"] for p in points if p.payload and label_of(p.payload) is True}
+        if offset is None:
+            return found
+
+
+def mark_events_sensitive(client: QdrantClient, event_ids: list[str], *, domain: str) -> None:
+    """Mark events sensitive, except any labelled as fine to share."""
+    if event_ids:
+        client.set_payload(
+            collection_name=collection_name(domain, "events"), payload={"sensitive": True},
+            points=Filter(
+                must=[HasIdCondition(has_id=event_ids)],
+                must_not=[FieldCondition(key="sensitive", match=MatchValue(value=False))],
+            ),
+        )
+
+
+def replace_with_markers(
+    client: QdrantClient, events: list[tuple[str, str]], *, domain: str,
+) -> None:
+    """Overwrite events, given as ``(event id, turn id)``, with a mark on their turn.
+
+    Nothing of the text stays: the vector, made from it, is replaced too.
+    """
+    if not events:
+        return
+    coll = collection_name(domain, "events")
+    size = client.get_collection(coll).config.params.vectors.size
+    client.upsert(collection_name=coll, points=[
+        PointStruct(id=eid, vector=[1.0] + [0.0] * (size - 1),
+                    payload={"turn_id": turn, "sensitive": True, "extracted": True})
+        for eid, turn in events
+    ])
 
 
 def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> dict[str, bool]:
@@ -657,8 +737,14 @@ def mark_event_set_aside(
     )
 
 
-def collection_stats(client: QdrantClient) -> dict[str, dict]:
-    """Get point counts and metadata for every (domain, kind) collection."""
+def collection_stats(client: QdrantClient, access: Access = Access.ALL) -> dict[str, dict]:
+    """Get point counts and metadata for every (domain, kind) collection.
+
+    A restricted ``access`` counts only what it can see, from the entities
+    themselves, so the counts don't give away that something is hidden.
+    """
+    if access.restricted:
+        return _visible_stats(client, access)
     stats: dict[str, dict] = {}
     for name in ALL_COLLECTIONS:
         if client.collection_exists(name):
@@ -666,4 +752,38 @@ def collection_stats(client: QdrantClient) -> dict[str, dict]:
             stats[name] = {"points": info.points_count}
         else:
             stats[name] = {"points": 0, "exists": False}
+    return stats
+
+
+def _count_visible_events(client: QdrantClient, collection: str, access: Access) -> int:
+    """Reads each label rather than filter in Qdrant, which matches a list by its elements."""
+    count, offset = 0, None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection, limit=1000, offset=offset,
+            with_payload=["sensitive"], with_vectors=False,
+        )
+        count += sum(access.allows(label_of(p.payload or {})) for p in points)
+        if offset is None:
+            return count
+
+
+def _visible_stats(client: QdrantClient, access: Access) -> dict[str, dict]:
+    stats: dict[str, dict] = {}
+    for domain in DOMAINS:
+        visible = [e for e in scroll_entities(client, domain=domain) if access.sees(e)]
+        decisions = sum(1 for e in visible if e.type == "decision")
+        counts = {
+            "entities": len(visible) - decisions,
+            "decisions": decisions,
+            "facts": sum(len(access.facts(e.facts)) for e in visible),
+        }
+        for kind in COLLECTION_KINDS:
+            name = collection_name(domain, kind)
+            if not client.collection_exists(name):
+                stats[name] = {"points": 0, "exists": False}
+            elif kind == "events":
+                stats[name] = {"points": _count_visible_events(client, name, access)}
+            else:
+                stats[name] = {"points": counts[kind]}
     return stats

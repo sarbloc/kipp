@@ -7,6 +7,7 @@ from typing import Optional, Protocol
 
 import numpy as np
 
+from kipp.access import Access
 from kipp.models import Entity, Fact
 
 
@@ -88,26 +89,58 @@ def longer_lifetime(a: str | None, b: str | None) -> str | None:
     return None if a is None or b is None else max(a, b)
 
 
+def _merged_label(old: Fact, new: Fact) -> bool | None:
+    """Label for ``old`` once ``new`` merges into it. ``sensitive`` always sticks.
+
+    Otherwise the label belongs to the wording it was given to, so it follows
+    whichever text survives: a longer unlabelled rewording of a cleared fact
+    isn't cleared.
+    """
+    if old.sensitive is True or new.sensitive is True:
+        return True
+    if new.text == old.text:
+        return old.sensitive if new.sensitive is None else new.sensitive
+    return new.sensitive if len(new.text) > len(old.text) else old.sensitive
+
+
+def _covers(old: Fact, new: Fact) -> bool:
+    """Whether storing ``new`` would add nothing to ``old``: same text, already
+    permanent, true for at least as long, and labelled at least as strictly."""
+    return (
+        old.is_current and old.text == new.text and old.expires is None
+        and (old.valid_from or old.added) <= (new.valid_from or new.added)
+        and (old.sensitive is True or old.sensitive is new.sensitive)
+    )
+
+
 def merge(
     entity: Entity,
     new_facts: list[Fact],
     embedder: EmbedderLike,
     now: datetime | None = None,
+    *,
+    access: Access = Access.ALL,
 ) -> Entity:
     """Merge new facts into an entity.
 
     For each new fact:
       - If a semantic duplicate exists (cosine >= 0.9):
           update last_seen and hit_count; replace text if new is longer;
-          keep the longer lifetime (permanent wins).
+          keep the longer lifetime (permanent wins) and a ``sensitive`` label.
       - Otherwise: append as a new fact.
 
     Expired facts are dropped first.
+
+    With a restricted ``access``, facts it can't see are left exactly as they
+    are: never merged into, never expired. A new fact it can't see either is
+    left out when a stored one already says all of it, so repeating the call
+    doesn't pile up copies. The caller can't tell the difference.
     """
     now = now or datetime.utcnow()
     today = now.date().isoformat()
 
-    entity.facts = drop_expired(entity.facts, now)
+    live = {id(f) for f in drop_expired(entity.facts, now)}
+    entity.facts = [f for f in entity.facts if id(f) in live or not access.allows(f.sensitive)]
 
     for new_fact in new_facts:
         # An incoming fact that is ALREADY superseded is immutable history (e.g.
@@ -117,12 +150,14 @@ def merge(
         # a repeated import stays idempotent (issue #21). No embedding needed:
         # history doesn't feed the current vector.
         if not new_fact.is_current:
-            already = any(
-                f.text == new_fact.text
-                and f.superseded_at == new_fact.superseded_at
-                for f in entity.facts
+            already = [
+                f for f in entity.facts
                 if not f.is_current
-            )
+                and f.text == new_fact.text
+                and f.superseded_at == new_fact.superseded_at
+            ]
+            for f in already:
+                f.sensitive = _merged_label(f, new_fact)
             if not already:
                 entity.facts.append(new_fact)
             continue
@@ -132,8 +167,12 @@ def merge(
         # immutable history: a re-asserted fact must not revive or mutate them —
         # it appends as a new current fact instead, leaving the historical
         # record intact for as-of queries.
-        current = [f for f in entity.facts if f.is_current]
+        current = [f for f in access.facts(entity.facts) if f.is_current]
         dupe = find_duplicate(new_fact, current, embedder)
+        if dupe is None and not access.allows(new_fact.sensitive) and any(
+            _covers(f, new_fact) for f in entity.facts
+        ):
+            continue
 
         if dupe is not None:
             dupe.hit_count += 1
@@ -149,6 +188,7 @@ def merge(
             # A re-assertion never shortens a fact's life: a permanent copy
             # makes the merged fact permanent, else the later expiry wins (#40).
             dupe.expires = longer_lifetime(dupe.expires, new_fact.expires)
+            dupe.sensitive = _merged_label(dupe, new_fact)
             if len(new_fact.text) > len(dupe.text):
                 dupe.text = new_fact.text
                 dupe.embedding = new_fact.embedding
@@ -248,22 +288,22 @@ def oversized_warning(entity: Entity, threshold: int = SPLIT_THRESHOLD) -> str |
 
 
 def mark_superseded(
-    entity: Entity, target: str, *, by: str, on_date: str
+    entity: Entity, target: str, *, by: str, on_date: str, access: Access = Access.ALL,
 ) -> Optional[Fact]:
     """Mark the current fact identified by ``target`` as superseded.
 
     ``target`` matches a current fact by exact text. The first matching current
     fact gets ``superseded_at = on_date`` and
     ``superseded_by = by`` (the replacing fact's text). Already-superseded facts
-    are skipped. Returns the fact that was superseded, or None if nothing
-    matched.
+    are skipped, and so are facts ``access`` can't see. Returns the fact that
+    was superseded, or None if nothing matched.
 
     Deterministic by design (issue #21): this records a supersession the caller
     has already decided on. The core never *infers* that one fact supersedes
     another — that semantic judgement is the LLM agent's job, mirroring how
     extract.py leaves entity creation to the agent.
     """
-    for f in entity.facts:
+    for f in access.facts(entity.facts):
         if not f.is_current:
             continue
         if f.text == target:

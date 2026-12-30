@@ -25,6 +25,7 @@ import logging
 from datetime import datetime
 from typing import Any, Callable, Optional
 
+from kipp.access import Access, label_of
 from kipp.client import (
     WriteConflict,
     WriteUnconfirmed,
@@ -40,7 +41,7 @@ from kipp.extract import (
     extract_events_with_index,
 )
 from kipp.facts import update_entity_outcome
-from kipp.locks import host_lock
+from kipp.locks import domain_lock
 from kipp.merge import merge
 from kipp.models import Entity, Fact
 
@@ -75,6 +76,7 @@ def run_extraction(
     now: Optional[datetime] = None,
     progress: Optional[ProgressFn] = None,
     match_untagged: bool = False,
+    access: Access = Access.ALL,
 ) -> dict[str, Any]:
     """Fetch unextracted events in ``domain`` and enrich matched entities.
 
@@ -92,6 +94,10 @@ def run_extraction(
         match_untagged: also cosine-match events with no ``[type:id]`` tag.
             Off by default (issue #33): tagged events route by id, untagged
             ones stay unextracted for the LLM agent.
+        access: which events are processed and which entities they can be
+            filed onto. Anything hidden stays queued for an unrestricted run.
+
+    Facts take their event's ``sensitive`` label.
 
     Returns a summary dict: events_processed, matched, unmatched,
     matched_events, unmatched_samples. ``matched``/``unmatched`` are sentence
@@ -103,10 +109,11 @@ def run_extraction(
     # One extraction per domain at a time, across processes and threads: two
     # runs fetching the same pending event would both apply it, since it's
     # only marked extracted once all its writes land.
-    with host_lock(f"extract-{domain}"):
+    with domain_lock(domain):
         return _run_extraction(
             client, embedder, domain=domain, since=since, batch_size=batch_size,
             threshold=threshold, now=now, progress=progress, match_untagged=match_untagged,
+            access=access,
         )
 
 
@@ -121,8 +128,10 @@ def _run_extraction(
     now: Optional[datetime],
     progress: Optional[ProgressFn],
     match_untagged: bool,
+    access: Access,
 ) -> dict[str, Any]:
-    events = get_unextracted_events(client, since=since, domain=domain)
+    events = [e for e in get_unextracted_events(client, since=since, domain=domain)
+              if access.allows(label_of(e))]
     if not events:
         return _empty_summary()
 
@@ -131,7 +140,8 @@ def _run_extraction(
 
     # Embed the entity corpus ONCE for the whole run (see module docstring) —
     # and only when untagged cosine matching is on; tag routing needs ids only.
-    entities = scroll_entities(client, domain=domain)
+    entities = [e for e in map(access.public, scroll_entities(client, domain=domain)) if e is not None]
+    labels = {e["id"]: label_of(e) for e in events}
     index = build_entity_index(entities, embedder, embed_facts=match_untagged)
 
     total_events = 0
@@ -163,7 +173,8 @@ def _run_extraction(
                 continue  # another run settled it since this one fetched it
             outcomes = [
                 _apply(client, embedder, event_id, entity, sentences,
-                       domain=domain, now=now, today=today)
+                       domain=domain, now=now, today=today,
+                       sensitive=labels[event_id], access=access)
                 for entity, sentences in targets.values()
             ]
             if "settled" in outcomes:
@@ -219,7 +230,7 @@ def _run_extraction(
 
 def _apply(
     client, embedder, event_id: str, entity: Entity, sentences: list[str], *,
-    domain: str, now: datetime, today: str,
+    domain: str, now: datetime, today: str, sensitive: bool | None, access: Access,
 ) -> str:
     """Merge one event's sentences into ``entity``.
 
@@ -234,8 +245,8 @@ def _apply(
             attempts["settled"] = True
             return None
         _reuse_embeddings(fresh, entity)
-        new = [Fact(text=s, added=today, source="extract") for s in sentences]
-        return merge(fresh, new, embedder, now=now)
+        new = [Fact(text=s, added=today, source="extract", sensitive=sensitive) for s in sentences]
+        return merge(fresh, new, embedder, now=now, access=access)
 
     try:
         merged, sent = update_entity_outcome(

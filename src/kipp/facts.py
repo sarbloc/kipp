@@ -27,6 +27,7 @@ from qdrant_client.models import (
     PointStruct,
 )
 
+from kipp.access import Access, label_field
 from kipp.client import (
     WriteConflict,
     collection_name,
@@ -59,7 +60,10 @@ def fact_point_id(entity_id: str, fact: Fact) -> str:
     unchanged id means an unchanged point. Superseding a fact changes its id:
     the old point is deleted and a flagged one written.
     """
-    key = "\x00".join([entity_id, fact.text, fact.valid_from or "", fact.superseded_at or ""])
+    parts = [entity_id, fact.text, fact.valid_from or "", fact.superseded_at or ""]
+    if fact.sensitive is not None:  # unlabelled facts keep the id they had before labels
+        parts.append(f"sensitive={fact.sensitive}")
+    key = "\x00".join(parts)
     h = hashlib.sha256(key.encode()).hexdigest()
     return f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
@@ -77,6 +81,7 @@ def _payload(entity: Entity, fact: Fact) -> dict:
         "valid_from": fact.valid_from,
         "superseded_at": fact.superseded_at,
         "current": fact.is_current,
+        **label_field(fact.sensitive),
     }
 
 
@@ -301,6 +306,7 @@ def search_facts(
     entity_type: str | None = None,
     current_only: bool = True,
     limit: int = FACT_FETCH,
+    access: Access = Access.ALL,
 ) -> dict[str, list[tuple[float, str]]]:
     """Nearest facts to ``query_vector``, grouped by entity id.
 
@@ -309,7 +315,8 @@ def search_facts(
     ``FACTS_PER_ENTITY``). Grouping happens in Qdrant, so a few entities with
     many matching facts can't use up the candidate window. Empty if the domain
     has no facts collection yet (pre-reindex installs fall back to entity
-    vectors alone).
+    vectors alone). ``access`` leaves out facts by label; the index can lag
+    the entity for a moment, so callers check hits against the entity too.
     """
     coll = collection_name(domain, "facts")
     if not client.collection_exists(coll):
@@ -323,7 +330,7 @@ def search_facts(
         collection_name=coll,
         group_by="entity_id",
         query=query_vector,
-        query_filter=Filter(must=must) if must else None,
+        query_filter=access.restrict(Filter(must=must) if must else None),
         limit=limit,
         group_size=FACTS_PER_ENTITY,
         with_payload=["text"],

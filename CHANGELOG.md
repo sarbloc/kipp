@@ -6,6 +6,24 @@ All notable changes to KIPP are recorded here. The format follows
 
 ## [Unreleased]
 
+**Upgrading:** nothing changes until you label a fact. Before you do, restart
+every running `kipp mcp`: a process on an older version drops the label when
+it rewrites an entity.
+
+### Added
+- Facts and events can be marked sensitive or fine to share, and an MCP server
+  can be started so it hides them (#97).
+  - `sensitive` in `memory_store` and `memory_event`;
+    `--sensitive/--not-sensitive` in `kipp store` and `kipp event`.
+  - `kipp mcp --hide-sensitive` leaves out what's marked sensitive;
+    `--only-cleared` shows only what's marked fine to share. Both cover every
+    tool, over stdio and `--http`, and a client can't change them.
+  - A mark sticks: storing the fact again doesn't clear it, and an update that
+    supersedes it is sensitive too unless told otherwise.
+  - `kipp label-plan` and `kipp label-apply` sort facts you already have.
+  - This limits an MCP server only. A process that can run `kipp` or reach
+    Qdrant still reads everything.
+
 ## [0.3.0]
 
 **Upgrading:** needs Qdrant server 1.17 or newer for conditional writes (the

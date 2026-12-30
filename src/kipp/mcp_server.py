@@ -7,6 +7,11 @@ streamable HTTP instead (see mcp_http.py).
 
 Tools mirror the existing CLI verbs and add an explicit `domain` parameter
 for routing between the per-domain Qdrant collections defined in client.py.
+
+`kipp mcp --hide-sensitive` and `--only-cleared` start a server that leaves out
+facts by their `sensitive` label (access.py). Every tool that returns or acts on
+stored data must go through `_access`: tests/test_access.py fails for a tool
+without a case there.
 """
 
 from __future__ import annotations
@@ -15,12 +20,16 @@ import functools
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
 
 import anyio
 from mcp.server.fastmcp import FastMCP
 
+from kipp.access import Access, inherited, label_field, label_of
 from kipp.config import EVENT_TTL_DAYS
 from kipp.client import (
     DOMAINS,
@@ -29,6 +38,7 @@ from kipp.client import (
     ensure_collections,
     get_client,
     get_entity,
+    get_event,
     get_unextracted_events,
     list_children,
     mark_event_extracted,
@@ -37,6 +47,7 @@ from kipp.client import (
 )
 from kipp.extract import MATCH_THRESHOLD
 from kipp.facts import update_entity
+from kipp.locks import domain_lock, label_lock
 from kipp.merge import (
     compact,
     current_fact_count,
@@ -56,7 +67,16 @@ from kipp.split import check_parent, move_facts
 SEARCH_FACTS_PER_HIT = 10
 SEARCH_FACT_WORDS = 400
 
+CANT_CLEAR = (
+    "stored without a label: this server can mark a fact sensitive but can't clear one "
+    "as fine to share"
+)
+
 _TOOLS: list[Callable[..., Any]] = []
+
+# What the running tool call may show. Set per call by ``build_server``, so one
+# process can hold servers with different access; ALL outside a call.
+_access: ContextVar[Access] = ContextVar("kipp_access", default=Access.ALL)
 
 
 def _tool(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -79,8 +99,23 @@ def _in_thread(fn: Callable[..., Any]) -> Callable[..., Any]:
     return call
 
 
-def build_server(*, threaded: bool = False, **settings: Any) -> FastMCP:
+def _with_access(fn: Callable[..., Any], access: Access) -> Callable[..., Any]:
+    """``fn`` limited to what ``access`` may see. The tool schema is the same."""
+    @functools.wraps(fn)
+    def call(*args: Any, **kwargs: Any) -> Any:
+        token = _access.set(access)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _access.reset(token)
+
+    return call
+
+
+def build_server(*, threaded: bool = False, access: Access = Access.ALL, **settings: Any) -> FastMCP:
     """A FastMCP server with every KIPP tool.
+
+    ``access`` decides which facts and events its tools can see.
 
     ``threaded`` runs each call in a worker thread, for transports with
     several clients. stdio has one client and keeps calls on the event loop,
@@ -88,6 +123,7 @@ def build_server(*, threaded: bool = False, **settings: Any) -> FastMCP:
     """
     server = FastMCP("kipp", **settings)
     for fn in _TOOLS:
+        fn = _with_access(fn, access)
         server.add_tool(_in_thread(fn) if threaded else fn)
     return server
 
@@ -125,10 +161,29 @@ def _entity_to_dict(entity: Entity) -> dict[str, Any]:
                 "valid_from": f.valid_from,
                 "superseded_at": f.superseded_at,
                 "superseded_by": f.superseded_by,
+                **label_field(f.sensitive),
             }
             for f in entity.facts
         ],
     }
+
+
+def _visible_parent(client: Any, parent: str | None, *, domain: str) -> str | None:
+    """``parent``, or None when this server can't see that entity."""
+    access = _access.get()
+    if parent is None or not access.restricted:
+        return parent
+    return parent if access.sees(get_entity(client, parent, domain=domain)) else None
+
+
+def _label_to_store(sensitive: bool | None) -> tuple[bool | None, dict[str, str]]:
+    """The label to write, and a note for the result if it isn't the one asked for.
+
+    Clearing a fact widens who sees it, so a restricted server can't do it.
+    """
+    if sensitive is False and _access.get().restricted:
+        return None, {"note": CANT_CLEAR}
+    return sensitive, {}
 
 
 def _validate_domain(domain: str) -> None:
@@ -145,6 +200,7 @@ def memory_store(
     supersedes: str | None = None,
     valid_from: str | None = None,
     parent: str | None = None,
+    sensitive: bool | None = None,
 ) -> dict[str, Any]:
     """Upsert an entity with a fact in the given domain.
 
@@ -165,6 +221,10 @@ def memory_store(
         parent: full id of the existing entity this one is a topic of, e.g.
             'person:alice' for 'person:alice-health'. Set it when creating a
             topic entity; ``memory_get`` on the parent then lists it.
+        sensitive: true for a fact that servers started with
+            ``--hide-sensitive`` must not show; false once it's known to be
+            fine to share; leave out if unsure. A fact that replaces a
+            sensitive one stays sensitive unless this says false.
 
     The superseded fact records ``superseded_by=content`` — the replacement text
     as the caller asserted it. That's a descriptive audit trail of intent, not a
@@ -178,7 +238,8 @@ def memory_store(
     the superseded fact's text, a ``warning`` when the fact is over 40 words
     (re-store it as shorter facts), and an ``oversized`` note when the entity
     holds over 30 current facts (file later facts on a topic entity named
-    ``<id>-<topic>``; nothing is trimmed).
+    ``<id>-<topic>``; nothing is trimmed). A ``note`` says when the
+    ``sensitive`` value asked for wasn't used.
     """
     _validate_domain(domain)
     client = get_client()
@@ -200,8 +261,10 @@ def memory_store(
         )
 
     if parent is not None:
-        check_parent(client, full_id, parent, domain=domain)
+        check_parent(client, full_id, parent, domain=domain, access=_access.get())
 
+    access = _access.get()
+    label, note = _label_to_store(sensitive)
     superseded = None
 
     def change(existing: Entity) -> Entity:
@@ -209,6 +272,7 @@ def memory_store(
         if parent is not None:
             existing.parent = parent
         superseded = None
+        marked = None
         if supersedes:
             # Record supersession before merging the replacement, so the old fact is
             # already historical and the new one merges as a current fact. The agent
@@ -218,19 +282,27 @@ def memory_store(
             # the same date, or an as-of query in the gap sees both as valid.
             marked = mark_superseded(
                 existing, supersedes, by=content, on_date=valid_from or today,
+                access=access,
             )
             superseded = marked.text if marked is not None else None
-        new_fact = Fact(text=content, added=today, source="mcp:store", valid_from=valid_from)
-        return merge(existing, [new_fact], embedder, now=now)
+        new_fact = Fact(
+            text=content, added=today, source="mcp:store", valid_from=valid_from,
+            sensitive=inherited(label, marked),
+        )
+        return merge(existing, [new_fact], embedder, now=now, access=access)
 
-    merged = update_entity(
-        client, embedder, full_id, change, domain=domain,
-        create=lambda: Entity(id=full_id, type=entity_type),
-    )
+    with label_lock(domain, label, supersedes):
+        merged = update_entity(
+            client, embedder, full_id, change, domain=domain,
+            create=lambda: Entity(id=full_id, type=entity_type),
+        )
     if merged is None:
         raise ValueError(f"{full_id} was deleted while storing this fact; store it again to re-create it")
 
-    result: dict[str, Any] = {"id": full_id, "facts": current_fact_count(merged), "domain": domain}
+    merged = replace(merged, facts=access.facts(merged.facts))
+    result: dict[str, Any] = {
+        "id": full_id, "facts": current_fact_count(merged), "domain": domain, **note,
+    }
     if supersedes:
         result["superseded"] = superseded
     warning = long_fact_warning(content)
@@ -253,10 +325,18 @@ def memory_get(entity_id: str, domain: str = "shared") -> dict[str, Any] | None:
     """
     _validate_domain(domain)
     client = get_client()
-    entity = get_entity(client, entity_id, domain=domain)
+    access = _access.get()
+    entity = access.public(get_entity(client, entity_id, domain=domain))
     if entity is None:
         return None
-    return {**_entity_to_dict(entity), "children": list_children(client, entity.id, domain=domain)}
+    children = list_children(client, entity.id, domain=domain)
+    if access.restricted:
+        children = [c for c in children if access.sees(get_entity(client, c, domain=domain))]
+    return {
+        **_entity_to_dict(entity),
+        "parent": _visible_parent(client, entity.parent, domain=domain),
+        "children": children,
+    }
 
 
 @_tool
@@ -267,7 +347,17 @@ def memory_list(
     """List entities in a domain, optionally filtered by type."""
     _validate_domain(domain)
     client = get_client()
-    entities = scroll_entities(client, entity_type=entity_type, domain=domain)
+    access = _access.get()
+    if access.restricted:
+        # Every type, because a parent can be of another type than its topics.
+        entities = [e for e in map(access.public, scroll_entities(client, domain=domain)) if e]
+        visible = {e.id for e in entities}
+        entities = [
+            replace(e, parent=e.parent if e.parent in visible else None)
+            for e in entities if not entity_type or e.type == entity_type
+        ]
+    else:
+        entities = scroll_entities(client, entity_type=entity_type, domain=domain)
     return [
         {
             "id": e.id, "type": e.type, "facts": len(e.facts),
@@ -308,9 +398,14 @@ def memory_search(
     embedder = _embedder_instance()
     results = search_entities(
         client, query, embedder, entity_type=entity_type, limit=limit,
-        domain=domain, as_of=as_of,
+        domain=domain, as_of=as_of, access=_access.get(),
     )
-    return [_search_hit(r.score, r.entity) for r in results]
+    return [
+        _search_hit(r.score, replace(
+            r.entity, parent=_visible_parent(client, r.entity.parent, domain=domain),
+        ))
+        for r in results
+    ]
 
 
 def _search_hit(score: float, entity: Entity) -> dict[str, Any]:
@@ -376,7 +471,7 @@ def memory_move(
     ensure_collections(client)
     result = move_facts(
         client, _embedder_instance(), source_id, target_id, facts,
-        domain=domain, now=datetime.utcnow(),
+        domain=domain, now=datetime.utcnow(), access=_access.get(),
     )
     return {
         "source": result.source,
@@ -403,11 +498,15 @@ def memory_event(
     session_id: str | None = None,
     profile: str | None = None,
     trigger_source: str | None = None,
+    sensitive: bool | None = None,
 ) -> dict[str, Any]:
     """Log a raw observation. No entity extraction happens immediately.
 
     Provenance fields (run_id/session_id/profile/trigger_source) are
     persisted on the event payload for later filtering.
+
+    ``sensitive`` works as in ``memory_store``, and carries over to the facts
+    extracted from the event.
     """
     _validate_domain(domain)
     client = get_client()
@@ -415,6 +514,7 @@ def memory_event(
     embedder = _embedder_instance()
 
     now = datetime.utcnow()
+    label, note = _label_to_store(sensitive)
     event_id = str(uuid.uuid4())
     vector = embedder.embed(text)
     expires = (now + timedelta(days=EVENT_TTL_DAYS)).isoformat()
@@ -433,8 +533,9 @@ def memory_event(
         session_id=session_id,
         profile=profile,
         trigger_source=trigger_source,
+        sensitive=label,
     )
-    return {"id": event_id, "domain": domain}
+    return {"id": event_id, "domain": domain, **note}
 
 
 @_tool
@@ -483,6 +584,7 @@ def memory_extract(
     return run_extraction(
         client, embedder, domain=domain, since=since_dt,
         batch_size=batch_size, threshold=threshold, match_untagged=match_untagged,
+        access=_access.get(),
     )
 
 
@@ -497,6 +599,8 @@ def memory_events_unextracted(
     returned (e.g. since_minutes=1440 for the last 24h); otherwise the whole
     unextracted backlog is considered. Results are oldest-first either way.
     Returns {"events": [{"id": str, "text": str, "timestamp": str}], "returned": int}.
+    An event with a ``sensitive`` label also carries it: pass the same value to
+    memory_store for the facts taken from that event.
     """
     _validate_domain(domain)
     client = get_client()
@@ -505,11 +609,14 @@ def memory_events_unextracted(
         if since_minutes is not None
         else None
     )
-    events = get_unextracted_events(client, since=since, domain=domain)
+    access = _access.get()
+    events = [e for e in get_unextracted_events(client, since=since, domain=domain)
+              if access.allows(label_of(e))]
     events.sort(key=lambda e: e.get("timestamp", ""))
     sliced = events[:limit]
     projected = [
-        {"id": e["id"], "text": e["text"], "timestamp": e.get("timestamp", "")}
+        {"id": e["id"], "text": e["text"], "timestamp": e.get("timestamp", ""),
+         **label_field(label_of(e))}
         for e in sliced
     ]
     return {"events": projected, "returned": len(projected)}
@@ -527,9 +634,15 @@ def memory_event_resolve(
     """
     _validate_domain(domain)
     client = get_client()
-    mark_event_extracted(
-        client, event_id, domain=domain, resolved_into=created_entity_id,
-    )
+    access = _access.get()
+    with domain_lock(domain) if access.restricted else nullcontext():
+        if access.restricted:
+            event = get_event(client, event_id, domain=domain)
+            if event is None or not access.allows(label_of(event)):
+                raise ValueError(f"event {event_id} not found in domain {domain!r}")
+        mark_event_extracted(
+            client, event_id, domain=domain, resolved_into=created_entity_id,
+        )
     return {"resolved": event_id, "created_entity_id": created_entity_id}
 
 
@@ -547,12 +660,12 @@ def memory_embed(text: str) -> list[float]:
 def memory_stats() -> dict[str, dict[str, Any]]:
     """Per-collection point counts for all (domain, kind) collections."""
     client = get_client()
-    return collection_stats(client)
+    return collection_stats(client, _access.get())
 
 
-def run() -> None:
+def run(access: Access = Access.ALL) -> None:
     """Entry point used by `kipp mcp`: the stdio server."""
-    build_server().run()
+    build_server(access=access).run()
 
 
 if __name__ == "__main__":

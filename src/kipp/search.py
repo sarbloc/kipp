@@ -16,10 +16,14 @@ from qdrant_client.models import (
     SearchParams,
 )
 
-from kipp.client import collection_name, entity_point_id, point_to_entity
+from kipp.access import Access
+from kipp.client import collection_name, entity_point_id, point_to_entity, scroll_entities
 from kipp.facts import FACT_FETCH, search_facts
-from kipp.merge import fact_score
+from kipp.merge import build_search_text, fact_score
 from kipp.models import Entity
+
+
+KEYWORD_SCORE = 0.5  # flat score of a keyword-only match
 
 
 class EmbedderLike(Protocol):
@@ -100,6 +104,7 @@ def search_entities(
     *,
     domain: str = "shared",
     as_of: str | None = None,
+    access: Access = Access.ALL,
 ) -> list[SearchResult]:
     """Search across entities and decisions collections within a domain.
 
@@ -123,6 +128,11 @@ def search_entities(
     ``as_of`` set, the fact search includes superseded facts, so an entity can
     be found by a fact that has since been replaced, but its ranking is still
     not a full historical view (issue #25).
+
+    A restricted ``access`` returns only facts it can see, and doesn't use
+    entity vectors: they're built from all the current facts, so using them, or
+    skipping them just for the entities that hide something, would show in the
+    scores. The keyword match is redone on the visible facts (``_visible_text_search``).
     """
     query_vector = embedder.embed(query)
 
@@ -144,7 +154,7 @@ def search_entities(
 
     results_map: dict[str, SearchResult] = {}
 
-    for kind in ("entities", "decisions"):
+    for kind in () if access.restricted else ("entities", "decisions"):
         coll = collection_name(domain, kind)
         if not client.collection_exists(coll):
             continue
@@ -165,24 +175,30 @@ def search_entities(
 
     fact_hits = search_facts(
         client, query_vector, domain=domain, entity_type=entity_type,
-        current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit),
+        current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit), access=access,
     )
 
-    text_results = _text_search(client, query, search_filter, fetch_limit, domain=domain)
+    if access.restricted:
+        text_results = _visible_text_search(client, query, entity_type, domain=domain, access=access)
+    else:
+        text_results = _text_search(client, query, search_filter, fetch_limit, domain=domain)
     for sr in text_results:
-        eid = sr.entity.id
-        if eid not in results_map:
-            results_map[eid] = sr
+        if sr.entity.id not in results_map:
+            results_map[sr.entity.id] = sr
 
     # After the keyword fallback, so a keyword-only hit keeps its flat score
     # when its best fact scores lower.
-    _merge_fact_hits(client, results_map, fact_hits, domain=domain)
+    _merge_fact_hits(client, results_map, fact_hits, domain=domain, access=access)
 
     ranked = sorted(results_map.values(), key=lambda r: r.score, reverse=True)
 
     now = datetime.utcnow()
     projected: list[SearchResult] = []
     for r in ranked:
+        shown = access.public(r.entity)
+        if shown is None:
+            continue
+        r.entity = shown
         _project_temporal(r.entity, as_of)
         if r.entity.facts:
             matched: dict[str, float] = {}
@@ -201,29 +217,42 @@ def _merge_fact_hits(
     fact_hits: dict[str, list[tuple[float, str]]],
     *,
     domain: str,
+    access: Access,
 ) -> None:
     """Fold fact hits into ``results_map``: each entity keeps its best score.
 
     Entities found only through a fact are fetched from their collection. A
-    fact point whose entity is gone (deleted mid-search) is skipped.
+    fact point whose entity is gone (deleted mid-search) is skipped. With a
+    restricted ``access`` only hits on facts the entity shows count: the index
+    can briefly hold a fact's point from before it was marked sensitive.
     """
-    missing = {}
-    for eid, hits in fact_hits.items():
-        best = hits[0][0]
-        if eid in results_map:
-            results_map[eid].score = max(results_map[eid].score, best)
-        else:
-            missing[entity_point_id(eid)] = best
+    def best(entity: Entity) -> float | None:
+        hits = fact_hits[entity.id]
+        if access.restricted:
+            texts = {f.text for f in access.facts(entity.facts)}
+            hits = [h for h in hits if h[1] in texts]
+        return hits[0][0] if hits else None
+
+    missing = []
+    for eid in fact_hits:
+        if eid not in results_map:
+            missing.append(entity_point_id(eid))
+            continue
+        score = best(results_map[eid].entity)
+        if score is not None:
+            results_map[eid].score = max(results_map[eid].score, score)
     if not missing:
         return
     for kind in ("entities", "decisions"):
         coll = collection_name(domain, kind)
         if not client.collection_exists(coll):
             continue
-        for p in client.retrieve(coll, ids=list(missing), with_payload=True):
+        for p in client.retrieve(coll, ids=missing, with_payload=True):
             entity = point_to_entity(p)
-            score = missing.get(str(p.id))
-            if score is not None and entity.id not in results_map:
+            if entity.id not in fact_hits or entity.id in results_map:
+                continue
+            score = best(entity)
+            if score is not None:
                 results_map[entity.id] = SearchResult(entity=entity, score=score)
 
 
@@ -257,9 +286,28 @@ def _text_search(
         )
         for p in points:
             entity = point_to_entity(p)
-            results.append(SearchResult(entity=entity, score=0.5))
+            results.append(SearchResult(entity=entity, score=KEYWORD_SCORE))
 
     return results
+
+
+def _visible_text_search(
+    client: QdrantClient, query: str, entity_type: str | None, *, domain: str, access: Access,
+) -> list[SearchResult]:
+    """``_text_search`` as if hidden facts weren't stored: every query word
+    must be in the search text the visible facts alone would give.
+
+    Reads the whole domain, since the stored text and its index include hidden
+    facts; at hundreds of entities that takes a few hundred milliseconds.
+    """
+    wanted = set(_WORD.findall(query.lower()))
+    if not wanted:
+        return []
+    visible = map(access.public, scroll_entities(client, entity_type=entity_type, domain=domain))
+    return [
+        SearchResult(entity=e, score=KEYWORD_SCORE) for e in visible
+        if e is not None and wanted <= set(_WORD.findall(build_search_text(e).lower()))
+    ]
 
 
 def format_results(results: list[SearchResult]) -> str:

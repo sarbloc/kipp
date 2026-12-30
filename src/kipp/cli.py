@@ -4,6 +4,7 @@ import os
 import shlex
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ import click
 import httpx
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
+from kipp.access import Access, inherited
 from kipp.backup import (
     DEFAULT_KEEP,
     RestoreError,
@@ -42,6 +44,7 @@ from kipp.client import (
 from kipp.extract import MATCH_THRESHOLD
 from kipp.maintenance import compact_domain, expire_events, expire_facts, reindex_domain
 from kipp.facts import update_entity
+from kipp.locks import domain_lock, label_lock
 from kipp.merge import (
     SPLIT_THRESHOLD,
     current_fact_count,
@@ -71,6 +74,16 @@ _domain_option = click.option(
     "--domain", type=click.Choice(DOMAINS), default="shared", show_default=True,
     help="Domain to operate on.",
 )
+
+_sensitive_option = click.option(
+    "--sensitive/--not-sensitive", "sensitive", default=None,
+    help="Mark it sensitive (hidden by `kipp mcp --hide-sensitive`) or cleared as fine to "
+         "share. Default: no label.",
+)
+
+
+def _label_text(sensitive: bool | None) -> str:
+    return {True: " [sensitive]", False: " [cleared]"}.get(sensitive, "")
 
 
 @main.command()
@@ -131,10 +144,11 @@ def _capture_summary(client) -> str:
     "--parent", default=None,
     help="Full id of the entity this one was split from, e.g. person:alice.",
 )
+@_sensitive_option
 @_domain_option
 def store(
     entity_type: str, entity_id: str, content: str, supersedes: str | None,
-    valid_from: str | None, parent: str | None, domain: str,
+    valid_from: str | None, parent: str | None, sensitive: bool | None, domain: str,
 ):
     """Directly upsert an entity with a fact."""
     client = get_client()
@@ -167,6 +181,7 @@ def store(
         if parent is not None:
             existing.parent = parent
         superseded = None
+        marked = None
         if supersedes:
             # Close the old fact exactly when the replacement starts (its valid_from,
             # falling back to today): a backdated replacement must end the old fact at
@@ -175,14 +190,18 @@ def store(
                 existing, supersedes, by=content, on_date=valid_from or today,
             )
             superseded = marked.text if marked is not None else None
-        new_fact = Fact(text=content, added=today, source="cli:store", valid_from=valid_from)
+        new_fact = Fact(
+            text=content, added=today, source="cli:store", valid_from=valid_from,
+            sensitive=inherited(sensitive, marked),
+        )
         return merge(existing, [new_fact], embedder, now=now)
 
     try:
-        merged = update_entity(
-            client, embedder, full_id, change, domain=domain,
-            create=lambda: Entity(id=full_id, type=entity_type),
-        )
+        with label_lock(domain, sensitive, supersedes):
+            merged = update_entity(
+                client, embedder, full_id, change, domain=domain,
+                create=lambda: Entity(id=full_id, type=entity_type),
+            )
     except WriteError as exc:
         raise click.ClickException(str(exc))
     if merged is None:
@@ -224,7 +243,8 @@ def get(entity_id: str, domain: str):
     for f in entity.facts:
         expires = f" [expires {f.expires}]" if f.expires else ""
         superseded = f" [superseded {f.superseded_at}]" if f.superseded_at else ""
-        click.echo(f"  [{f.hit_count}x] {f.text} (since {f.added}, last seen {f.last_seen}){expires}{superseded}")
+        click.echo(f"  [{f.hit_count}x] {f.text} (since {f.added}, last seen {f.last_seen})"
+                   f"{expires}{superseded}{_label_text(f.sensitive)}")
 
 
 @main.command()
@@ -328,8 +348,9 @@ def eval_cmd(case_file: Path | None, k: int, as_json: bool):
 @click.argument("text")
 @click.option("--source", default="conversation", help="Event source: conversation|task|cron")
 @click.option("--agent", default="main", help="Agent name")
+@_sensitive_option
 @_domain_option
-def event(text: str, source: str, agent: str, domain: str):
+def event(text: str, source: str, agent: str, sensitive: bool | None, domain: str):
     """Log a raw observation. No entity extraction happens immediately."""
     client = get_client()
     ensure_collections(client)
@@ -343,7 +364,7 @@ def event(text: str, source: str, agent: str, domain: str):
     store_event(
         client, event_id=event_id, text=text, vector=vector,
         timestamp=now.isoformat(), source=source, agent=agent, expires=expires,
-        domain=domain,
+        domain=domain, sensitive=sensitive,
     )
     click.echo(f"Logged event: {event_id[:8]}...")
 
@@ -731,6 +752,67 @@ def split_apply_cmd(plan_file: Path, apply_changes: bool):
         click.echo("DRY-RUN: nothing written. Pass --apply to move facts.")
 
 
+@main.command(name="label-plan")
+@click.option(
+    "--domain", type=click.Choice([*DOMAINS, "all"]), default="all",
+    show_default=True, help="Domain to list, or 'all'.",
+)
+@click.option("--include-labelled", is_flag=True, help="List facts that already have a label too.")
+@click.option(
+    "-o", "--output", type=click.Path(dir_okay=False, path_type=Path), required=True,
+    help="New file to write the plan to, readable by you only.",
+)
+def label_plan_cmd(domain: str, include_labelled: bool, output: Path):
+    """List facts and waiting events with no `sensitive` label, to be sorted. Read-only.
+
+    In the file, set each entry's "sensitive" to true (hide it) or false (fine
+    to share), or leave it null to skip it. Then run `kipp label-apply`.
+    """
+    import json as json_mod
+
+    from kipp.backup import write_private
+    from kipp.labels import plan_labels
+
+    plan = plan_labels(get_client(), _resolve_domains(domain), include_labelled=include_labelled)
+    text = json_mod.dumps(plan, indent=2, ensure_ascii=False) + "\n"
+    try:
+        write_private(output, text.encode())
+    except FileExistsError:
+        raise click.ClickException(f"{output} already exists; choose a new file")
+    click.echo(f"Wrote {len(plan['entries'])} entries to {output}")
+
+
+@main.command(name="label-apply")
+@click.argument("plan_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--apply", "apply_changes", is_flag=True, help="Write the labels. Default is a dry run.")
+def label_apply_cmd(plan_file: Path, apply_changes: bool):
+    """Label facts and events as a filled-in label plan says.
+
+    Dry run by default. Restart every running `kipp mcp` older than this
+    version first: it would drop the labels when it rewrites an entity.
+    """
+    import json as json_mod
+
+    from kipp.labels import apply_labels
+
+    client = get_client()
+    embedder = _get_embedder() if apply_changes else None
+    try:
+        r = apply_labels(client, embedder, json_mod.loads(plan_file.read_text()), apply=apply_changes)
+    except ValueError as exc:
+        raise click.ClickException(str(exc))
+    except WriteError as exc:
+        raise click.ClickException(f"{exc}: stopped part-way; run the same plan again to finish")
+    verb = "marked" if apply_changes else "would mark"
+    click.echo(f"{verb} {r.sensitive} sensitive, {r.cleared} fine to share; "
+               f"{r.already} already so, {r.undecided} undecided")
+    for entry, reason in r.refused:
+        click.echo(f"  skipped {entry['domain']}/{entry.get('entity') or entry.get('event')}: "
+                   f"{reason}: {_clip(entry['text'])}", err=True)
+    if not apply_changes:
+        click.echo("DRY-RUN: nothing written. Pass --apply to write the labels.")
+
+
 @main.command(name="compact")
 @click.option("--max-facts", default=20, help="Max facts per entity")
 @_maintenance_domain
@@ -844,10 +926,11 @@ def import_cmd(file: str, domain: str):
             return merge(existing, [replace(f) for f in entity.facts], embedder, now=now)
 
         try:
-            written = update_entity(
-                client, embedder, entity.id, change, domain=d,
-                create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
-            )
+            with domain_lock(d):  # a record can mark a fact already stored
+                written = update_entity(
+                    client, embedder, entity.id, change, domain=d,
+                    create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
+                )
         except WriteError as exc:
             this = (f"{entity.id} may have been imported: check it" if isinstance(exc, WriteUnconfirmed)
                     else f"{entity.id} was not imported")
@@ -887,34 +970,36 @@ def repair(domain: str, apply_changes: bool):
     now = datetime.utcnow()
 
     for d in DOMAINS if domain == "all" else [domain]:
-        entities = scroll_entities(client, domain=d)
-        plan = plan_repair(entities)
-        moves_by_pair = Counter((m.source_id, m.target_id) for m in plan.moves)
-        click.echo(
-            f"[{d}] {len(plan.moves)} facts to move, "
-            f"{sum(plan.missing_targets.values())} with a missing target, "
-            f"{sum(plan.untagged_extracted.values())} untagged extracted."
-        )
-        for (src, dst), n in moves_by_pair.most_common():
-            click.echo(f"  move {n:>4}  {src} -> {dst}")
-        for tag, n in plan.missing_targets.most_common():
-            click.echo(f"  missing {n:>4}  {tag}")
-        for eid, n in plan.untagged_extracted.most_common(10):
-            click.echo(f"  untagged {n:>4}  {eid}")
-        if apply_changes and plan.moves:
-            try:
-                rewritten = apply_repair(client, embedder, d, entities, plan, now)
-            except WriteUnconfirmed as exc:
-                raise click.ClickException(
-                    f"{exc}: stopped; a fact may be on both entities. Check it before "
-                    "re-running repair"
-                )
-            except WriteError as exc:
-                raise click.ClickException(
-                    f"{exc}: stopped before losing anything (a fact may be on both "
-                    "entities); re-run repair to finish"
-                )
-            click.echo(f"  applied: {rewritten} entities rewritten")
+        # From the read to the write: it copies facts as they were read.
+        with domain_lock(d) if apply_changes else nullcontext():
+            entities = scroll_entities(client, domain=d)
+            plan = plan_repair(entities)
+            moves_by_pair = Counter((m.source_id, m.target_id) for m in plan.moves)
+            click.echo(
+                f"[{d}] {len(plan.moves)} facts to move, "
+                f"{sum(plan.missing_targets.values())} with a missing target, "
+                f"{sum(plan.untagged_extracted.values())} untagged extracted."
+            )
+            for (src, dst), n in moves_by_pair.most_common():
+                click.echo(f"  move {n:>4}  {src} -> {dst}")
+            for tag, n in plan.missing_targets.most_common():
+                click.echo(f"  missing {n:>4}  {tag}")
+            for eid, n in plan.untagged_extracted.most_common(10):
+                click.echo(f"  untagged {n:>4}  {eid}")
+            if apply_changes and plan.moves:
+                try:
+                    rewritten = apply_repair(client, embedder, d, entities, plan, now)
+                except WriteUnconfirmed as exc:
+                    raise click.ClickException(
+                        f"{exc}: stopped; a fact may be on both entities. Check it before "
+                        "re-running repair"
+                    )
+                except WriteError as exc:
+                    raise click.ClickException(
+                        f"{exc}: stopped before losing anything (a fact may be on both "
+                        "entities); re-run repair to finish"
+                    )
+                click.echo(f"  applied: {rewritten} entities rewritten")
 
     if not apply_changes:
         click.echo("DRY-RUN: nothing written. Pass --apply to move facts.")
@@ -930,14 +1015,27 @@ def repair(domain: str, apply_changes: bool):
               help="A name clients use to reach the server (hostname or reverse proxy). Repeatable.")
 @click.option("--no-auth", is_flag=True,
               help="Accept requests without a token. Loopback addresses only.")
-def mcp(use_http, host, port, allowed_hosts, no_auth):
-    """Run the MCP server: stdio by default (Endurance, Claude Code), or --http."""
+@click.option("--hide-sensitive", is_flag=True,
+              help="Leave out facts and events marked sensitive.")
+@click.option("--only-cleared", is_flag=True,
+              help="Show only facts and events marked as fine to share (--not-sensitive).")
+def mcp(use_http, host, port, allowed_hosts, no_auth, hide_sensitive, only_cleared):
+    """Run the MCP server: stdio by default (Endurance, Claude Code), or --http.
+
+    --hide-sensitive and --only-cleared apply to every tool and can't be changed
+    by a client. They limit this server only: a process that can run kipp or
+    reach Qdrant still reads everything.
+    """
+    if hide_sensitive and only_cleared:
+        raise click.UsageError("use --hide-sensitive or --only-cleared, not both")
+    access = (Access.HIDE_SENSITIVE if hide_sensitive
+              else Access.ONLY_CLEARED if only_cleared else Access.ALL)
     if not use_http:
         if host is not None or port is not None or allowed_hosts or no_auth:
             raise click.UsageError("--host, --port, --allowed-host and --no-auth need --http")
         from kipp.mcp_server import run
 
-        run()
+        run(access)
         return
 
     from kipp import mcp_http
@@ -946,7 +1044,8 @@ def mcp(use_http, host, port, allowed_hosts, no_auth):
     port = port or mcp_http.DEFAULT_PORT
     try:
         token = mcp_http.resolve_token(os.environ.get(mcp_http.TOKEN_ENV), host=host, no_auth=no_auth)
-        app = mcp_http.build_app(token, host=host, port=port, allowed_hosts=list(allowed_hosts))
+        app = mcp_http.build_app(token, host=host, port=port, allowed_hosts=list(allowed_hosts),
+                                 access=access)
     except mcp_http.ConfigError as e:
         raise click.UsageError(str(e)) from e
     if no_auth:

@@ -46,14 +46,18 @@ from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct
 
 from kipp import capture
+from kipp.access import label_field
 from kipp.client import (
     retired_events,
+    mark_events_sensitive,
     mark_events_superseded,
     requeue_events,
+    sensitive_turns,
     unextracted_event_ids_by,
     upsert_event_points,
 )
 from kipp.config import DOMAINS, EVENT_TTL_DAYS
+from kipp.locks import domain_lock
 
 log = logging.getLogger("kipp.flush")
 
@@ -159,7 +163,13 @@ class _Writer:
 
     def _write(self, domain: str) -> None:
         batch, self._pending[domain] = self._pending[domain], []
+        with domain_lock(domain):
+            self._write_batch(domain, batch)
+
+    def _write_batch(self, domain: str, batch: list[dict]) -> None:
         ids = {r["id"]: version_id(r["id"], r["text"]) for r in batch}
+        # A turn marked sensitive stays so as it grows into new versions.
+        marked = sensitive_turns(self._client, list(ids), domain=domain)
         stored = retired_events(self._client, list(ids.values()), domain=domain)
         todo = [r for r in batch if ids[r["id"]] not in stored]
         revived = [ids[r["id"]] for r in batch if stored.get(ids[r["id"]])]
@@ -168,19 +178,23 @@ class _Writer:
             if self._embedder is None:  # loaded only when something needs embedding
                 self._embedder = self._get_embedder()
             vectors = self._embedder.embed_batch([r["text"] for r in todo])
-            points = [PointStruct(id=ids[r["id"]], vector=v, payload=_payload(r, self._now))
+            points = [PointStruct(id=ids[r["id"]], vector=v, payload={
+                          **_payload(r, self._now), **label_field(True if r["id"] in marked else None)})
                       for r, v in zip(todo, vectors, strict=True)]
             upsert_event_points(self._client, points, domain=domain)
             self._result.written += len(todo)
             self._result.domains[domain] += len(todo)
-        requeue_events(self._client, revived, domain=domain)
-        self._result.requeued += len(revived)
-        # The current versions are queued first, then the others retired: a
-        # failure in between leaves both queued (a duplicate to consolidate),
-        # never neither.
         current = set(ids.values())
         older = unextracted_event_ids_by(self._client, "turn_id", list(ids), domain=domain)
         superseded = {eid: ids[tid] for eid, tid in older if eid not in current and tid in ids}
+        # Those not written above too: a requeued version, or one an interrupted
+        # flush wrote before its turn was marked. One cleared by hand stays so.
+        mark_events_sensitive(self._client, sorted(ids[t] for t in marked), domain=domain)
+        # The current versions are queued first, then the others retired: a
+        # failure in between leaves both queued (a duplicate to consolidate),
+        # never neither.
+        requeue_events(self._client, revived, domain=domain)
+        self._result.requeued += len(revived)
         mark_events_superseded(self._client, superseded, domain=domain)
         self._result.superseded += len(superseded)
 

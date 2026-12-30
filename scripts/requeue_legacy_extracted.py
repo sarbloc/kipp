@@ -34,6 +34,7 @@ import argparse
 import sys
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -42,16 +43,19 @@ import warnings
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct, SnapshotPriority
 
+from kipp.access import label_field, label_of, stricter
 from kipp.client import (
     collection_name,
     ensure_collections,
     get_client,
+    get_event,
     point_to_entity,
     scroll_entities,
 )
 from kipp.embedder import Embedder
 from kipp.extract import parse_lead_tag
 from kipp.facts import write_entity
+from kipp.locks import domain_lock
 from kipp.models import Entity, Fact
 from kipp.repair import apply_repair, plan_repair
 
@@ -140,11 +144,14 @@ def has_body(fact: Fact) -> bool:
 
 
 def event_point(
-    domain: str, entity: Entity, fact: Fact, vector: list[float], now: datetime,
+    client: QdrantClient, domain: str, entity: Entity, fact: Fact, vector: list[float], now: datetime,
 ) -> PointStruct:
     latest = now - timedelta(hours=25)
     ts = min(datetime.fromisoformat(fact.added), latest)
     eid = str(uuid.uuid5(NS, f"{domain}|{entity.id}|{fact.added}|{fact.text}"))
+    # A re-run after a crash writes over the first run's event; keep a mark set since.
+    earlier = get_event(client, eid, domain=domain)
+    label = fact.sensitive if earlier is None else stricter(fact.sensitive, label_of(earlier))
     return PointStruct(id=eid, vector=vector, payload={
         "text": fact.text,
         "timestamp": ts.isoformat(),
@@ -154,6 +161,7 @@ def event_point(
         "expires": (now + timedelta(days=REQUEUE_TTL_DAYS)).isoformat(),
         "requeued_from": entity.id,
         "original_added": fact.added,
+        **label_field(label),
     })
 
 
@@ -172,35 +180,37 @@ def main() -> None:
         pre = legacy_keys(snapshot)  # before the replay mutates the snapshot
         absorbed = repair_absorbers(snapshot, embedder, now)
         pre -= absorbed
-        live = scroll_entities(client, domain=domain)
-        plan = [(e, [f for f in e.facts if is_legacy(e, f, pre)]) for e in live]
-        plan = [(e, out) for e, out in plan if out]
-        total = sum(len(out) for _, out in plan)
-        bare = sum(1 for _, out in plan for f in out if not has_body(f))
-        emptied = [e.id for e, out in plan if len(out) == len(e.facts)]
-        print(f"[{domain}] {total - bare} facts to requeue, {bare} bare tags to drop, "
-              f"from {len(plan)} entities ({len(emptied)} left with no facts); "
-              f"legacy set {len(pre)}, {len(absorbed)} repair-verified.")
-        for e, out in sorted(plan, key=lambda p: -len(p[1]))[:8]:
-            print(f"  {len(out):5d}  {e.id}  ({len(e.facts) - len(out)} kept)")
-        for eid in emptied:
-            print(f"  empty  {eid}")
-        if not args.apply:
-            continue
+        # From the read to the write: it copies facts as they were read.
+        with domain_lock(domain) if args.apply else nullcontext():
+            live = scroll_entities(client, domain=domain)
+            plan = [(e, [f for f in e.facts if is_legacy(e, f, pre)]) for e in live]
+            plan = [(e, out) for e, out in plan if out]
+            total = sum(len(out) for _, out in plan)
+            bare = sum(1 for _, out in plan for f in out if not has_body(f))
+            emptied = [e.id for e, out in plan if len(out) == len(e.facts)]
+            print(f"[{domain}] {total - bare} facts to requeue, {bare} bare tags to drop, "
+                  f"from {len(plan)} entities ({len(emptied)} left with no facts); "
+                  f"legacy set {len(pre)}, {len(absorbed)} repair-verified.")
+            for e, out in sorted(plan, key=lambda p: -len(p[1]))[:8]:
+                print(f"  {len(out):5d}  {e.id}  ({len(e.facts) - len(out)} kept)")
+            for eid in emptied:
+                print(f"  empty  {eid}")
+            if not args.apply:
+                continue
 
-        events = collection_name(domain, "events")
-        for entity, out in plan:
-            keep = [f for f in out if has_body(f)]
-            vectors = embedder.embed_batch([f.text for f in keep]) if keep else []
-            points = [event_point(domain, entity, f, v, now) for f, v in zip(keep, vectors)]
-            for i in range(0, len(points), 100):
-                client.upsert(events, points=points[i:i + 100])
-            leaving = {id(f) for f in out}
-            entity.facts = [f for f in entity.facts if id(f) not in leaving]
-            entity.last_updated = now.isoformat()
-            write_entity(client, entity, embedder, domain=domain, now=now)
-        print(f"  applied: {total - bare} events written, {bare} bare tags dropped, "
-              f"{len(plan)} entities rewritten")
+            events = collection_name(domain, "events")
+            for entity, out in plan:
+                keep = [f for f in out if has_body(f)]
+                vectors = embedder.embed_batch([f.text for f in keep]) if keep else []
+                points = [event_point(client, domain, entity, f, v, now) for f, v in zip(keep, vectors)]
+                for i in range(0, len(points), 100):
+                    client.upsert(events, points=points[i:i + 100])
+                leaving = {id(f) for f in out}
+                entity.facts = [f for f in entity.facts if id(f) not in leaving]
+                entity.last_updated = now.isoformat()
+                write_entity(client, entity, embedder, domain=domain, now=now)
+            print(f"  applied: {total - bare} events written, {bare} bare tags dropped, "
+                  f"{len(plan)} entities rewritten")
 
     if not args.apply:
         print("DRY-RUN: nothing written. Pass --apply to requeue.")

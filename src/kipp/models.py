@@ -21,6 +21,9 @@ class Fact:
     valid_from: Optional[str] = None  # ISO date the fact became true in the world
     superseded_at: Optional[str] = None  # ISO date it stopped being true (None = current)
     superseded_by: Optional[str] = None  # identifier (text) of the replacing fact
+    # True: sensitive. False: reviewed, fine to share. None: unlabelled. Decides
+    # which MCP servers show the fact (kipp.access).
+    sensitive: Optional[bool] = None
 
     @property
     def is_current(self) -> bool:
@@ -87,3 +90,4 @@ class Event:
     session_id: Optional[str] = None
     profile: Optional[str] = None
     trigger_source: Optional[str] = None  # telegram_message | ha_motion | ...
+    sensitive: Optional[bool] = None  # as Fact.sensitive; carried onto extracted facts
