@@ -25,6 +25,7 @@ from kipp.client import (
     set_event_label,
 )
 from kipp.facts import EmbedderLike, update_entity
+from kipp.locks import host_lock
 from kipp.models import Entity
 
 
@@ -92,7 +93,8 @@ def apply_labels(
     """Label facts and events as ``plan`` says; with ``apply=False``, only report.
 
     An entry covers the copies of its text that still have the label the plan
-    recorded. If none do, somebody labelled it since, and it's refused. Raises
+    recorded. If none do, somebody labelled it since, and it's refused. So is an
+    event that became facts since: those need labelling, not the event. Raises
     ValueError for a malformed plan, before writing anything.
     """
     result = LabelResult()
@@ -134,13 +136,29 @@ def apply_labels(
             _count(result, e, state)
 
     for e in events:
-        stored = get_event(client, e["event"], domain=e["domain"])
-        found = stored is not None and stored.get("text") == e["text"]
-        state = _state(e, [label_of(stored)] if found else [])
-        if state == "write" and apply:
-            set_event_label(client, e["event"], e["sensitive"], domain=e["domain"])
+        if not apply:
+            _count(result, e, _event_state(client, e))
+            continue
+        # Extraction reads an event's label, then writes its facts with it.
+        with host_lock(f"extract-{e['domain']}"):
+            state = _event_state(client, e)
+            if state == "write" and not set_event_label(
+                client, e["event"], e["sensitive"], was=e["label"], domain=e["domain"],
+            ):
+                state = _event_state(client, e)
+                if state == "write":
+                    raise RuntimeError(f"event {e['event']} could not be labelled")
         _count(result, e, state)
     return result
+
+
+def _event_state(client: QdrantClient, entry: dict[str, Any]) -> str:
+    stored = get_event(client, entry["event"], domain=entry["domain"])
+    if stored is None or stored.get("text") != entry["text"]:
+        return "not found"
+    if stored.get("extracted"):
+        return "it was processed after the plan was made; make a new plan to label what came of it"
+    return _state(entry, [label_of(stored)])
 
 
 def _state(entry: dict[str, Any], stored: list[bool | None]) -> str:

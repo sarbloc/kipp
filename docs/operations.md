@@ -165,11 +165,13 @@ rm labels.json
 - **Clearing a mark.** Storing a sensitive fact again never clears it. Use
   `kipp label-plan --include-labelled` and set `"sensitive": false`.
 - **Changed since.** An entry is skipped, and reported, if its fact was
-  labelled after the plan was made.
+  labelled, or its event turned into facts, after the plan was made. Make
+  another plan at the end to catch anything stored in the meantime.
 
 An update that `supersedes` a sensitive fact is sensitive too, unless it says
 otherwise. Facts take the label of the event they came from. Captured
-conversation turns have no label. Backups, exports and imports keep labels.
+conversation turns start with no label; one marked sensitive stays so as the
+turn grows. Backups, exports and imports keep labels.
 
 ### Splitting an entity
 

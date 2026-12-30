@@ -126,10 +126,11 @@ def search_entities(
     be found by a fact that has since been replaced, but its ranking is still
     not a full historical view (issue #25).
 
-    A restricted ``access`` returns only facts it can see, and nothing hidden
-    affects what's found or how it scores: an entity with a hidden current
-    fact is matched through its visible facts' own points only, since its
-    vector and keyword text include the hidden one.
+    A restricted ``access`` returns only facts it can see, and searches fact
+    points alone. An entity's vector and keyword text are built from all its
+    current facts, so using them, or skipping them just for the entities that
+    hide something, would show in the scores. It finds nothing in a domain
+    without a facts collection.
     """
     query_vector = embedder.embed(query)
 
@@ -147,13 +148,11 @@ def search_entities(
     # search into an O(N) scan (Codex review of PR #23). as_of ranking is
     # best-effort regardless (entity vectors are current-state only — issue #25),
     # so a capped candidate window is the right tradeoff over scanning everything.
-    # A restricted search over-fetches the same way: entities it can't match by
-    # vector still take up places in the window.
-    fetch_limit = max(limit * (10 if as_of is not None or access.restricted else 2), limit)
+    fetch_limit = max(limit * (10 if as_of is not None else 2), limit)
 
     results_map: dict[str, SearchResult] = {}
 
-    for kind in ("entities", "decisions"):
+    for kind in () if access.restricted else ("entities", "decisions"):
         coll = collection_name(domain, kind)
         if not client.collection_exists(coll):
             continue
@@ -168,8 +167,6 @@ def search_entities(
 
         for hit in hits.points:
             entity = point_to_entity(hit)
-            if access.hides_current(entity):
-                continue
             eid = entity.id
             if eid not in results_map or hit.score > results_map[eid].score:
                 results_map[eid] = SearchResult(entity=entity, score=hit.score)
@@ -179,11 +176,10 @@ def search_entities(
         current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit), access=access,
     )
 
-    text_results = _text_search(client, query, search_filter, fetch_limit, domain=domain)
-    for sr in text_results:
-        eid = sr.entity.id
-        if eid not in results_map and not access.hides_current(sr.entity):
-            results_map[eid] = sr
+    if not access.restricted:
+        for sr in _text_search(client, query, search_filter, fetch_limit, domain=domain):
+            if sr.entity.id not in results_map:
+                results_map[sr.entity.id] = sr
 
     # After the keyword fallback, so a keyword-only hit keeps its flat score
     # when its best fact scores lower.

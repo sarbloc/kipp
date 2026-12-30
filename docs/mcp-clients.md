@@ -205,7 +205,10 @@ server applies one setting to all its clients; run two servers, with different
 ports and tokens, if they need different ones.
 
 A restricted server can still write. It can mark a fact sensitive but can't
-clear one, and it can't change, replace or move a fact it can't see. Storing
+clear one, and it can't change, replace or move a fact it can't see. Its search
+matches single facts only, without the whole-entity and keyword matches, because
+those are built from hidden facts too; run `kipp reindex` once if the store was
+created before facts were indexed. Storing
 something close to a hidden fact adds a second fact, because merging them
 would confirm a guess. See
 [what this does and doesn't protect](../README.md#sensitive-facts).

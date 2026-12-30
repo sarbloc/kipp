@@ -27,6 +27,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    HasIdCondition,
     IsEmptyCondition,
     MatchAny,
     MatchValue,
@@ -507,11 +508,50 @@ def get_event(client: QdrantClient, event_id: str, *, domain: str) -> dict | Non
     return dict(points[0].payload or {}) if points else None
 
 
-def set_event_label(client: QdrantClient, event_id: str, sensitive: bool, *, domain: str) -> None:
+def set_event_label(
+    client: QdrantClient, event_id: str, sensitive: bool, *, was: bool | None, domain: str,
+) -> bool:
+    """Label a waiting event, only if its label is still ``was``. Returns whether it has the new one.
+
+    An event that left the queue isn't labelled: its text is in facts by now
+    (or in a newer version of the captured turn), which this wouldn't reach.
+    """
+    label = (IsEmptyCondition(is_empty=PayloadField(key="sensitive")) if was is None
+             else FieldCondition(key="sensitive", match=MatchValue(value=was)))
     client.set_payload(
-        collection_name=collection_name(domain, "events"),
-        payload={"sensitive": sensitive}, points=[event_id],
+        collection_name=collection_name(domain, "events"), payload={"sensitive": sensitive},
+        points=Filter(must=[
+            HasIdCondition(has_id=[event_id]), label,
+            FieldCondition(key="extracted", match=MatchValue(value=False)),
+        ]),
     )
+    event = get_event(client, event_id, domain=domain)
+    return event is not None and event.get("sensitive") is sensitive
+
+
+def sensitive_turns(client: QdrantClient, turn_ids: list[str], *, domain: str) -> set[str]:
+    """Which of these captured turns have a version marked sensitive."""
+    flt = Filter(must=[
+        FieldCondition(key="turn_id", match=MatchAny(any=turn_ids)),
+        FieldCondition(key="sensitive", match=MatchValue(value=True)),
+    ])
+    found, offset = set(), None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name(domain, "events"), scroll_filter=flt,
+            limit=256, offset=offset, with_payload=["turn_id"], with_vectors=False,
+        )
+        found |= {(p.payload or {})["turn_id"] for p in points}
+        if offset is None:
+            return found
+
+
+def mark_events_sensitive(client: QdrantClient, event_ids: list[str], *, domain: str) -> None:
+    if event_ids:
+        client.set_payload(
+            collection_name=collection_name(domain, "events"),
+            payload={"sensitive": True}, points=event_ids,
+        )
 
 
 def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> dict[str, bool]:

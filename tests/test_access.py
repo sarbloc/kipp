@@ -9,6 +9,8 @@ what it may show fails here.
 import asyncio
 import json
 import re
+import threading
+from collections import Counter
 
 import pytest
 from click.testing import CliRunner
@@ -17,9 +19,17 @@ from starlette.testclient import TestClient
 from kipp import mcp_http, mcp_server
 from kipp.access import Access, inherited, label_of, stricter
 from kipp.cli import main
-from kipp.client import get_entity, get_event, scroll_entities, store_event
+from kipp.client import (
+    get_entity,
+    get_event,
+    mark_event_extracted,
+    scroll_entities,
+    set_event_label,
+    store_event,
+)
 from kipp.facts import fact_point_id, write_entity
-from kipp.merge import build_vector_text
+from kipp.labels import apply_labels, plan_labels
+from kipp.locks import host_lock
 from kipp.models import Entity, Fact
 from kipp.search import search_entities
 from tests.test_mcp_http import BASE, TOKEN, _call, _post, _rpc
@@ -27,6 +37,7 @@ from tests.test_mcp_server import mcp_env  # noqa: F401  (fixture)
 
 DAY = "2026-03-10"
 STAMP = f"{DAY}T12:00:00"
+NEVER_YET = "2999-01-01"
 
 SECRET = "Quokka salary is ninety"  # current fact beside visible ones
 OLD_SECRET = "Quokka salary was eighty"  # superseded fact beside visible ones
@@ -59,7 +70,8 @@ def _seed(client, embedder, hidden_label, *, hidden: bool, domain="shared"):
         assert write_entity(client, entity, embedder, domain=domain)
 
     secret = [
-        _fact(SECRET, hidden_label),
+        _fact(SECRET, hidden_label, expires=NEVER_YET),
+        _fact("Quokka badge number is six", hidden_label, expires=DAY),  # expired, not yet cleaned up
         _fact(OLD_SECRET, hidden_label, superseded_at=DAY, superseded_by=SECRET),
     ] if hidden else []
     put("person:alice", [
@@ -107,6 +119,8 @@ CASES = {
         {"query": SECRET, "limit": 20}, {"query": LONE_SECRET, "limit": 20},
         {"query": OLD_SECRET, "limit": 20, "as_of": "2026-03-09"},
         {"query": "quokka", "limit": 20}, {"query": "Alice", "limit": 20, "entity_type": "person"},
+        # What alice's own vector would be built from if nothing were hidden.
+        {"query": "[person] person:alice. Alice manages the auth team", "limit": 20},
     ],
     "memory_move": [
         {"source_id": "person:alice", "target_id": "person:bob",
@@ -141,20 +155,9 @@ def _answer(server, tool, arguments):
 
 
 def _comparable(answer):
-    """``answer`` without write times and search scores.
-
-    A score comes from the entity vector or from one fact, whichever is
-    higher. An entity with a hidden fact is scored from its facts only, so its
-    score can be lower than if the hidden fact had never been there.
-    """
+    """``answer`` without write times, and scores to 6 places (float noise below that)."""
     answer = re.sub(r'\d{4}-\d\d-\d\dT[\d:.]+', "TIME", answer)
-    return re.sub(r'(\\?"score\\?": )[\d.]+', r"\g<1>0", answer)
-
-
-def _hits(answer):
-    """Search hits in a fixed order: scores are ignored, so ranking is too."""
-    result = json.loads(answer.splitlines()[1])["result"]
-    return sorted(json.dumps(h, sort_keys=True) for h in result)
+    return re.sub(r'(score\\?": )([\d.e-]+)', lambda m: f"{m[1]}{float(m[2]):.6f}", answer)
 
 
 def _store(monkeypatch, embedder):
@@ -173,14 +176,16 @@ def _store(monkeypatch, embedder):
 
 
 def _hidden_state(client, label):
-    """Hidden facts and events as stored, minus what re-storing one may change:
-    its hit count, and an unlabelled one can be marked sensitive."""
-    facts = {
-        (e.id, f.text, f.superseded_at, f.superseded_by)
-        for e in scroll_entities(client) for f in e.facts
-        if MARKER in f.text.lower() and f.sensitive in (label, True)
-    }
+    """Hidden facts and the hidden event, exactly as stored."""
+    facts = Counter(
+        (e.id, json.dumps({k: v for k, v in vars(f).items() if k != "embedding"}, sort_keys=True))
+        for e in scroll_entities(client) for f in e.facts if _is_hidden(f, label)
+    )
     return facts, get_event(client, HIDDEN_EVENT_ID, domain="shared")
+
+
+def _is_hidden(fact, label):
+    return MARKER in fact.text.lower() and fact.sensitive is label
 
 
 def test_every_tool_has_cases():
@@ -210,11 +215,9 @@ def test_hidden_data_does_not_show(access, label, tool, arguments, embedder, mon
     if MARKER not in json.dumps(arguments).lower():
         assert MARKER not in shown.replace(TO_HIDDEN_EVENT, "").lower()
     # What the call itself passed in may be echoed; anything beyond that is a leak.
+    assert _comparable(shown) == _comparable(reference)
     if tool == "memory_search":
-        assert _hits(_comparable(shown)) == _hits(_comparable(reference))
-        assert MARKER not in json.dumps(_hits(shown)).lower()
-    else:
-        assert _comparable(shown) == _comparable(reference)
+        assert MARKER not in shown.lower()
 
 
 @pytest.mark.parametrize("tool", sorted(CASES))
@@ -233,19 +236,6 @@ def test_the_seed_would_leak_without_a_restriction(tool, embedder, monkeypatch):
     if tool == "memory_event_resolve":  # an unrestricted server doesn't check that the id exists
         return
     assert differs
-
-
-def test_a_hidden_fact_is_not_what_finds_its_entity(mcp_env, embedder, monkeypatch):  # noqa: F811
-    """The entity's vector and keyword text include the hidden fact, so a match
-    on either would confirm a guess about it."""
-    _seed(mcp_env, embedder, True, hidden=True)
-    monkeypatch.setattr("kipp.search.search_facts", lambda *a, **k: {})
-    alice = get_entity(mcp_env, "person:alice")
-    for query in (build_vector_text(alice), "quokka"):
-        found = {a: {r.entity.id for r in search_entities(mcp_env, query, embedder, limit=20, access=a)}
-                 for a in (Access.ALL, Access.HIDE_SENSITIVE)}
-        assert "person:alice" in found[Access.ALL]
-        assert not {"person:alice", HIDDEN_ENTITY} & found[Access.HIDE_SENSITIVE]
 
 
 def test_search_checks_hits_against_the_entity(mcp_env, embedder, raw_upsert):  # noqa: F811
@@ -321,6 +311,14 @@ def test_restating_a_hidden_fact_does_not_pile_up(mcp_env):  # noqa: F811
         _store_as(Access.HIDE_SENSITIVE, content="Bo is ill", sensitive=True)
         _store_as(Access.ONLY_CLEARED, content="Bo likes tea")
     assert len(get_entity(mcp_env, "person:bo").facts) == 2
+
+
+def test_a_restated_hidden_fact_that_says_more_is_kept_beside_it(mcp_env, embedder):  # noqa: F811
+    hidden = _fact("Bo is ill", None, expires=NEVER_YET)
+    write_entity(mcp_env, Entity(id="person:bo", type="person", facts=[hidden], last_updated=STAMP), embedder)
+    _store_as(Access.ONLY_CLEARED, content="Bo is ill", sensitive=True)
+    stored = get_entity(mcp_env, "person:bo").facts
+    assert [(f.sensitive, f.expires, f.hit_count) for f in stored] == [(None, NEVER_YET, 1), (True, None, 1)]
 
 
 @pytest.mark.parametrize("passed,stored", [(None, True), (True, True), (False, False)])
@@ -522,6 +520,41 @@ def test_label_apply_refuses_a_label_changed_since(cli_env, tmp_path):
     out = _cli("label-apply", str(path), "--apply")
     assert "its label changed after the plan was made" in out and "not found" in out
     assert _labels(cli_env) == {"Bo is ill": True}
+
+
+def _event_plan(client, sensitive, **flags):
+    plan = plan_labels(client, ["shared"], **flags)
+    for e in plan["entries"]:
+        e["sensitive"] = sensitive
+    return plan
+
+
+def test_label_apply_waits_for_extraction_and_refuses_what_it_processed(mcp_env, embedder):  # noqa: F811
+    _seed(mcp_env, embedder, None, hidden=False)
+    event = mcp_server.memory_event("[person:alice] Alice resigned.")["id"]
+    plan = _event_plan(mcp_env, True)
+    plan["entries"] = [e for e in plan["entries"] if e.get("event") == event]
+    results = []
+    worker = threading.Thread(target=lambda: results.append(apply_labels(mcp_env, embedder, plan, apply=True)))
+    with host_lock("extract-shared"):  # an extraction in progress, which has read the event
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive()
+        mark_event_extracted(mcp_env, event)
+    worker.join(10)
+    (_, reason), = results[0].refused
+    assert "processed after the plan was made" in reason and results[0].sensitive == 0
+    assert "sensitive" not in get_event(mcp_env, event, domain="shared")
+
+
+def test_an_event_label_is_only_replaced_if_it_is_the_one_expected(mcp_env):  # noqa: F811
+    event = mcp_server.memory_event("Bo resigned.")["id"]
+    assert set_event_label(mcp_env, event, True, was=None, domain="shared")
+    assert not set_event_label(mcp_env, event, False, was=None, domain="shared")
+    assert get_event(mcp_env, event, domain="shared")["sensitive"] is True
+    assert set_event_label(mcp_env, event, False, was=True, domain="shared")
+    mark_event_extracted(mcp_env, event)
+    assert not set_event_label(mcp_env, event, True, was=False, domain="shared")
 
 
 def test_label_plan_does_not_overwrite(cli_env, tmp_path):

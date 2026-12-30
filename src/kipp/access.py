@@ -8,9 +8,13 @@ A restricted server behaves as if the facts it can't see weren't stored: they
 don't appear in results, counts, scores or errors, and an entity with nothing
 visible left doesn't exist for it. Two consequences for writes:
 
-- it can't change a fact it can't see (supersede, move, or reword by merging);
+- it can't change a fact it can't see (supersede, move, merge into, or expire);
 - storing a near-duplicate of a hidden fact adds a second fact. Merging them
   would tell the client its guess was right.
+
+Only facts and events have labels. An entity's own fields (type, parent,
+``last_updated``) don't, so a server that writes to an entity it couldn't see
+gets those back with it.
 """
 
 from __future__ import annotations
@@ -51,12 +55,6 @@ class Access(Enum):
         if entity is None:
             return False
         return self is Access.ALL or any(self.allows(f.sensitive) for f in entity.facts)
-
-    def hides_current(self, entity: Entity) -> bool:
-        """Whether a current fact is hidden. The entity's vector and keyword
-        text are built from its current facts, so a match on them would then
-        say something about a fact this server can't show."""
-        return any(f.is_current and not self.allows(f.sensitive) for f in entity.facts)
 
     def public(self, entity: Entity | None) -> Entity | None:
         """What this server may show of ``entity``, or None if nothing. Never write it back.

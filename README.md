@@ -113,8 +113,10 @@ agents that shouldn't see them.
 
 **This limits an MCP server, not the machine.** Anything that can run the `kipp`
 command or reach Qdrant directly still reads everything, including an agent
-with a shell. Hidden facts can also show indirectly: an entity's
-`last_updated` changes when a hidden fact is added to it.
+with a shell. Labels cover facts and events, not the entity around them: its
+`last_updated` changes when a hidden fact is added, and an agent that guesses
+the id of an entity with only hidden facts, and stores something there, then
+sees that entity's type and parent.
 
 [Labelling facts you already have](https://github.com/sarbloc/kipp/blob/main/docs/operations.md#labelling-sensitive-facts)
 is a one-off step.

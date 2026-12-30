@@ -103,6 +103,16 @@ def _merged_label(old: Fact, new: Fact) -> bool | None:
     return new.sensitive if len(new.text) > len(old.text) else old.sensitive
 
 
+def _covers(old: Fact, new: Fact) -> bool:
+    """Whether storing ``new`` would add nothing to ``old``: same text, already
+    permanent, true for at least as long, and labelled at least as strictly."""
+    return (
+        old.is_current and old.text == new.text and old.expires is None
+        and (old.valid_from or old.added) <= (new.valid_from or new.added)
+        and (old.sensitive is True or old.sensitive is new.sensitive)
+    )
+
+
 def merge(
     entity: Entity,
     new_facts: list[Fact],
@@ -121,15 +131,16 @@ def merge(
 
     Expired facts are dropped first.
 
-    With a restricted ``access``, only facts it can see are candidates. The one
-    exception is a new fact it can't see either: that merges into a hidden
-    fact with the very same text, so repeating the call doesn't pile up copies.
-    The caller can't tell the difference.
+    With a restricted ``access``, facts it can't see are left exactly as they
+    are: never merged into, never expired. A new fact it can't see either is
+    left out when a stored one already says all of it, so repeating the call
+    doesn't pile up copies. The caller can't tell the difference.
     """
     now = now or datetime.utcnow()
     today = now.date().isoformat()
 
-    entity.facts = drop_expired(entity.facts, now)
+    live = {id(f) for f in drop_expired(entity.facts, now)}
+    entity.facts = [f for f in entity.facts if id(f) in live or not access.allows(f.sensitive)]
 
     for new_fact in new_facts:
         # An incoming fact that is ALREADY superseded is immutable history (e.g.
@@ -158,8 +169,10 @@ def merge(
         # record intact for as-of queries.
         current = [f for f in access.facts(entity.facts) if f.is_current]
         dupe = find_duplicate(new_fact, current, embedder)
-        if dupe is None and not access.allows(new_fact.sensitive):
-            dupe = next((f for f in entity.facts if f.is_current and f.text == new_fact.text), None)
+        if dupe is None and not access.allows(new_fact.sensitive) and any(
+            _covers(f, new_fact) for f in entity.facts
+        ):
+            continue
 
         if dupe is not None:
             dupe.hit_count += 1

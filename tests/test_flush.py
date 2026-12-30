@@ -10,7 +10,12 @@ from click.testing import CliRunner
 
 import kipp.cli as cli_mod
 from kipp import capture, flush
-from kipp.client import collection_name, get_unextracted_events, mark_event_extracted
+from kipp.client import (
+    collection_name,
+    get_unextracted_events,
+    mark_event_extracted,
+    set_event_label,
+)
 from kipp.flush import flush_spool, naive_utc, version_id
 
 NOW = datetime(2026, 11, 28, 8, 0, 0)
@@ -141,6 +146,31 @@ def test_changed_turn_retires_the_unconsolidated_older_version(cli_env, embedder
     assert event(cli_env, rec(2))["extracted"] is False  # another turn is untouched
     queued = {e["id"] for e in get_unextracted_events(cli_env)}
     assert queued == {version_id(rec(1)["id"], V2), version_id(rec(2)["id"], rec(2)["text"])}
+
+
+def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder, monkeypatch):
+    def flushed(text):
+        spool(rec(1, text), rec(2))
+        flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+        return event(cli_env, rec(1, text)).get("sensitive", "absent")
+
+    def label(text, sensitive, was):
+        assert set_event_label(cli_env, version_id(rec(1)["id"], text), sensitive, was=was, domain="shared")
+
+    assert flushed(V1) == "absent"
+    # Marked while the flush that replaces it is running.
+    real = flush.upsert_event_points
+    def upsert(*a, **k):
+        label(V1, True, None)
+        real(*a, **k)
+    monkeypatch.setattr(flush, "upsert_event_points", upsert)
+    assert flushed(V2) is True
+    monkeypatch.setattr(flush, "upsert_event_points", real)
+    assert flushed(V2 + " and more") is True
+    assert flushed(V1) is True  # rewound
+    label(V1, False, True)
+    assert flushed(V1) is False  # cleared by hand; an unchanged turn doesn't undo that
+    assert "sensitive" not in event(cli_env, rec(2))
 
 
 def test_resolving_a_version_read_before_an_update_leaves_the_update_queued(cli_env, embedder):
