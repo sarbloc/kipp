@@ -16,6 +16,7 @@ from qdrant_client.models import (
     SearchParams,
 )
 
+from kipp.access import Access
 from kipp.client import collection_name, entity_point_id, point_to_entity
 from kipp.facts import FACT_FETCH, search_facts
 from kipp.merge import fact_score
@@ -100,6 +101,7 @@ def search_entities(
     *,
     domain: str = "shared",
     as_of: str | None = None,
+    access: Access = Access.ALL,
 ) -> list[SearchResult]:
     """Search across entities and decisions collections within a domain.
 
@@ -123,6 +125,11 @@ def search_entities(
     ``as_of`` set, the fact search includes superseded facts, so an entity can
     be found by a fact that has since been replaced, but its ranking is still
     not a full historical view (issue #25).
+
+    A restricted ``access`` returns only facts it can see, and nothing hidden
+    affects what's found or how it scores: an entity with a hidden current
+    fact is matched through its visible facts' own points only, since its
+    vector and keyword text include the hidden one.
     """
     query_vector = embedder.embed(query)
 
@@ -140,7 +147,9 @@ def search_entities(
     # search into an O(N) scan (Codex review of PR #23). as_of ranking is
     # best-effort regardless (entity vectors are current-state only — issue #25),
     # so a capped candidate window is the right tradeoff over scanning everything.
-    fetch_limit = max(limit * (10 if as_of is not None else 2), limit)
+    # A restricted search over-fetches the same way: entities it can't match by
+    # vector still take up places in the window.
+    fetch_limit = max(limit * (10 if as_of is not None or access.restricted else 2), limit)
 
     results_map: dict[str, SearchResult] = {}
 
@@ -159,30 +168,36 @@ def search_entities(
 
         for hit in hits.points:
             entity = point_to_entity(hit)
+            if access.hides_current(entity):
+                continue
             eid = entity.id
             if eid not in results_map or hit.score > results_map[eid].score:
                 results_map[eid] = SearchResult(entity=entity, score=hit.score)
 
     fact_hits = search_facts(
         client, query_vector, domain=domain, entity_type=entity_type,
-        current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit),
+        current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit), access=access,
     )
 
     text_results = _text_search(client, query, search_filter, fetch_limit, domain=domain)
     for sr in text_results:
         eid = sr.entity.id
-        if eid not in results_map:
+        if eid not in results_map and not access.hides_current(sr.entity):
             results_map[eid] = sr
 
     # After the keyword fallback, so a keyword-only hit keeps its flat score
     # when its best fact scores lower.
-    _merge_fact_hits(client, results_map, fact_hits, domain=domain)
+    _merge_fact_hits(client, results_map, fact_hits, domain=domain, access=access)
 
     ranked = sorted(results_map.values(), key=lambda r: r.score, reverse=True)
 
     now = datetime.utcnow()
     projected: list[SearchResult] = []
     for r in ranked:
+        shown = access.public(r.entity)
+        if shown is None:
+            continue
+        r.entity = shown
         _project_temporal(r.entity, as_of)
         if r.entity.facts:
             matched: dict[str, float] = {}
@@ -201,29 +216,42 @@ def _merge_fact_hits(
     fact_hits: dict[str, list[tuple[float, str]]],
     *,
     domain: str,
+    access: Access,
 ) -> None:
     """Fold fact hits into ``results_map``: each entity keeps its best score.
 
     Entities found only through a fact are fetched from their collection. A
-    fact point whose entity is gone (deleted mid-search) is skipped.
+    fact point whose entity is gone (deleted mid-search) is skipped. With a
+    restricted ``access`` only hits on facts the entity shows count: the index
+    can briefly hold a fact's point from before it was marked sensitive.
     """
-    missing = {}
-    for eid, hits in fact_hits.items():
-        best = hits[0][0]
-        if eid in results_map:
-            results_map[eid].score = max(results_map[eid].score, best)
-        else:
-            missing[entity_point_id(eid)] = best
+    def best(entity: Entity) -> float | None:
+        hits = fact_hits[entity.id]
+        if access.restricted:
+            texts = {f.text for f in access.facts(entity.facts)}
+            hits = [h for h in hits if h[1] in texts]
+        return hits[0][0] if hits else None
+
+    missing = []
+    for eid in fact_hits:
+        if eid not in results_map:
+            missing.append(entity_point_id(eid))
+            continue
+        score = best(results_map[eid].entity)
+        if score is not None:
+            results_map[eid].score = max(results_map[eid].score, score)
     if not missing:
         return
     for kind in ("entities", "decisions"):
         coll = collection_name(domain, kind)
         if not client.collection_exists(coll):
             continue
-        for p in client.retrieve(coll, ids=list(missing), with_payload=True):
+        for p in client.retrieve(coll, ids=missing, with_payload=True):
             entity = point_to_entity(p)
-            score = missing.get(str(p.id))
-            if score is not None and entity.id not in results_map:
+            if entity.id not in fact_hits or entity.id in results_map:
+                continue
+            score = best(entity)
+            if score is not None:
                 results_map[entity.id] = SearchResult(entity=entity, score=score)
 
 

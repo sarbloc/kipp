@@ -190,6 +190,26 @@ command line: put `KIPP_MCP_TOKEN=...` in a file only you can read and load
 it with `EnvironmentFile=`. The server holds no sessions, so a restart doesn't
 strand clients.
 
+## Hiding sensitive facts
+
+Add `--hide-sensitive` to leave out everything marked sensitive, or
+`--only-cleared` to show only what was marked fine to share. Both work with
+stdio and `--http`:
+
+```bash
+claude mcp add --scope user kipp -- kipp mcp --hide-sensitive
+```
+
+In a JSON config, that's `"args": ["mcp", "--hide-sensitive"]`. An `--http`
+server applies one setting to all its clients; run two servers, with different
+ports and tokens, if they need different ones.
+
+A restricted server can still write. It can mark a fact sensitive but can't
+clear one, and it can't change, replace or move a fact it can't see. Storing
+something close to a hidden fact adds a second fact, because merging them
+would confirm a guess. See
+[what this does and doesn't protect](../README.md#sensitive-facts).
+
 ## Checking it works
 
 Ask your agent to "store a fact that my favourite editor is Helix, then search

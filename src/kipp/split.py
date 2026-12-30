@@ -26,6 +26,7 @@ from typing import Protocol, Sequence
 import numpy as np
 from qdrant_client import QdrantClient
 
+from kipp.access import Access, stricter
 from kipp.client import WriteConflict, get_entity, list_children
 from kipp.facts import sync_until_stable, write_entity
 from kipp.locks import host_lock
@@ -60,9 +61,9 @@ class EmbedderLike(Protocol):
     def embed_batch(self, texts: list[str]) -> list[list[float]]: ...
 
 
-def fact_key(fact: Fact) -> tuple[str, str | None, str | None]:
+def fact_key(fact: Fact) -> tuple[str, str | None, str | None, bool | None]:
     """A fact's identity for moves: the same fields its search point id covers."""
-    return (fact.text, fact.valid_from, fact.superseded_at)
+    return (fact.text, fact.valid_from, fact.superseded_at, fact.sensitive)
 
 
 # --- moving facts ----------------------------------------------------------
@@ -90,12 +91,15 @@ def validate_entity_id(entity_id: str) -> str:
     return etype
 
 
-def check_parent(client: QdrantClient, entity_id: str, parent: str, *, domain: str) -> None:
-    """Raise ``ValueError`` unless ``parent`` is another existing entity in ``domain``."""
+def check_parent(
+    client: QdrantClient, entity_id: str, parent: str, *, domain: str, access: Access = Access.ALL,
+) -> None:
+    """Raise ``ValueError`` unless ``parent`` is another existing entity in ``domain``
+    (one ``access`` can't see counts as missing)."""
     validate_entity_id(parent)
     if parent == entity_id:
         raise ValueError(f"{entity_id} can't be its own parent")
-    if get_entity(client, parent, domain=domain) is None:
+    if not access.sees(get_entity(client, parent, domain=domain)):
         raise ValueError(f"parent {parent} not found in domain {domain!r}")
 
 
@@ -200,6 +204,7 @@ def move_facts(
     now: datetime,
     apply: bool = True,
     related: Sequence[str] = (),
+    access: Access = Access.ALL,
 ) -> MoveResult:
     """Move the facts of ``source_id`` whose text is in ``texts`` to ``target_id``.
 
@@ -229,6 +234,10 @@ def move_facts(
     moved facts again.
 
     With ``apply=False`` nothing is written; the result says what would move.
+
+    A restricted ``access`` moves and reports only facts it can see. Hidden
+    ones stay where they are, on both entities, and play no part in deciding
+    what moves; an entity with nothing visible is reported as missing.
     """
     validate_entity_id(source_id)
     target_type = validate_entity_id(target_id)
@@ -236,22 +245,26 @@ def move_facts(
         raise ValueError("source and target are the same entity")
     if not apply:
         return _move(client, embedder, source_id, target_id, target_type, texts,
-                     domain=domain, now=now, apply=False, related=related)
+                     domain=domain, now=now, apply=False, related=related, access=access)
     with move_lock(domain):
         return _move(client, embedder, source_id, target_id, target_type, texts,
-                     domain=domain, now=now, apply=True, related=related)
+                     domain=domain, now=now, apply=True, related=related, access=access)
 
 
 def _move(
     client: QdrantClient, embedder: EmbedderLike, source_id: str, target_id: str,
     target_type: str, texts: list[str], *, domain: str, now: datetime, apply: bool,
-    related: Sequence[str],
+    related: Sequence[str], access: Access,
 ) -> MoveResult:
+    def pick(entity: Entity, target: Entity) -> tuple[list[Fact], set[str], int]:
+        visible = replace(entity, facts=access.facts(entity.facts))
+        return select_facts(visible, texts, [*access.facts(target.facts), *others])
+
     source = get_entity(client, source_id, domain=domain)
-    if source is None:
+    if source is None or not access.sees(source):
         raise ValueError(f"{source_id} not found in domain {domain!r}")
     target = get_entity(client, target_id, domain=domain)
-    result = MoveResult(source=source_id, target=target_id, created=target is None)
+    result = MoveResult(source=source_id, target=target_id, created=not access.sees(target))
     if target is None:
         target = Entity(id=target_id, type=target_type, parent=source_id)
 
@@ -260,10 +273,10 @@ def _move(
     related = [*related, *list_children(client, source_id, domain=domain)]
     others = [
         f for rid in dict.fromkeys(related) if rid not in (source_id, target_id)
-        for f in (get_entity(client, rid, domain=domain) or Entity(id=rid, type="")).facts
+        for f in access.facts((get_entity(client, rid, domain=domain) or Entity(id=rid, type="")).facts)
     ]
-    facts, matched, carried = select_facts(source, texts, [*target.facts, *others])
-    on_target = {f.text for f in target.facts}
+    facts, matched, carried = pick(source, target)
+    on_target = {f.text for f in access.facts(target.facts)}
     wanted = list(dict.fromkeys(texts))
     result.moved = [t for t in wanted if t in matched]
     result.already = [t for t in wanted if t not in matched and t in on_target]
@@ -275,11 +288,11 @@ def _move(
             # Nothing left to move, but a crash inside the last source write
             # can have left its search points stale: repair both indexes.
             sync_until_stable(client, source, embedder, domain=domain)
-            if not result.created:
+            if target.rev is not None:
                 sync_until_stable(client, target, embedder, domain=domain)
-        _land(target, facts)
-        result.source_facts = _current(source, without={fact_key(f) for f in facts})
-        result.target_facts = _current(target)
+        _land(target, facts, access)
+        result.source_facts = _current(source, access, without={fact_key(f) for f in facts})
+        result.target_facts = _current(target, access)
         return result
 
     fresh: Entity | None = source
@@ -300,7 +313,7 @@ def _move(
                 break
             target = stored_target or Entity(id=target_id, type=target_type, parent=source_id)
             target.facts = _without(target.facts, appended)
-        added = _land(target, facts)
+        added = _land(target, facts, access)
         target.last_updated = now.isoformat()
         try:
             write_entity(client, target, embedder, domain=domain, now=now)
@@ -316,7 +329,7 @@ def _move(
         fresh = get_entity(client, source_id, domain=domain)
         if fresh is None:
             break  # deleted meanwhile: the facts are safe on the target; don't resurrect it
-        again, _, _ = select_facts(fresh, texts, [*target.facts, *others])
+        again, _, _ = pick(fresh, target)
         if again == facts:
             break
         facts = again
@@ -330,7 +343,7 @@ def _move(
         # Remove only facts exactly as the target received them, and only
         # those still on it. One changed since stays on both.
         stored = get_entity(client, target_id, domain=domain)
-        safe = _still_on(stored, landed)
+        safe = _still_on(stored, landed, access)
         target = stored or Entity(id=target_id, type=target_type)
         if len(safe) < len(landed):
             log.warning(
@@ -340,28 +353,28 @@ def _move(
             )
         if safe:
             fresh, safe, stored = _drop_from_source(client, embedder, fresh, safe, stored,
-                                                    target_id, domain=domain, now=now)
+                                                    target_id, domain=domain, now=now, access=access)
             target = stored or Entity(id=target_id, type=target_type)
 
         landed = safe
 
     # Report what happened, not what was asked: a text moved only if it is
     # now current on the target and no longer current on the source.
-    on_source = {f.text for f in fresh.facts if f.is_current} if fresh is not None else set()
-    on_target = {f.text for f in target.facts if f.is_current}
+    on_source = {f.text for f in access.facts(fresh.facts) if f.is_current} if fresh is not None else set()
+    on_target = {f.text for f in access.facts(target.facts) if f.is_current}
     asked = result.moved
     result.moved = [t for t in asked if t in on_target and t not in on_source]
     result.left = [t for t in asked if t not in result.moved]
     requested = set(texts)
     result.carried = sum(1 for f in landed if not (f.is_current and f.text in requested))
-    result.source_facts = _current(fresh) if fresh is not None else 0
-    result.target_facts = _current(target)
+    result.source_facts = _current(fresh, access) if fresh is not None else 0
+    result.target_facts = _current(target, access)
     return result
 
 
 def _drop_from_source(
     client: QdrantClient, embedder: EmbedderLike, source: Entity, moved: list[Fact],
-    target: Entity | None, target_id: str, *, domain: str, now: datetime,
+    target: Entity | None, target_id: str, *, domain: str, now: datetime, access: Access,
 ) -> tuple[Entity | None, list[Fact], Entity | None]:
     """Write ``source`` without ``moved``, re-reading when another write got there first.
 
@@ -378,7 +391,7 @@ def _drop_from_source(
             if fresh is None:
                 return None, moved, target
             target = get_entity(client, target_id, domain=domain)
-            kept = _still_on(target, moved)
+            kept = _still_on(target, moved, access)
             if len(kept) < len(moved):
                 log.warning(
                     "move %s -> %s (%s): %d fact(s) left the target while retrying; "
@@ -426,13 +439,13 @@ def _copy_key(fact: Fact) -> tuple:
             fact.added, fact.source)
 
 
-def _still_on(target: Entity | None, facts: list[Fact]) -> list[Fact]:
+def _still_on(target: Entity | None, facts: list[Fact], access: Access) -> list[Fact]:
     """The ``facts`` that ``target`` holds an intact copy of, one copy each.
 
-    Intact: same identity, and at least the original's hit count, last-seen
-    and lifetime, so a stale write to the target can't cost metadata.
+    Intact: same identity, and at least the original's hit count, last-seen,
+    lifetime and label, so a stale write to the target can't cost metadata.
     """
-    free = list(target.facts) if target else []
+    free = access.facts(target.facts) if target else []
     kept = []
     for f in facts:
         i = next((i for i, t in enumerate(free) if _covers(t, f)), None)
@@ -448,22 +461,25 @@ def _covers(copy: Fact, original: Fact) -> bool:
         and copy.hit_count >= original.hit_count
         and (copy.last_seen or "") >= (original.last_seen or "")
         and longer_lifetime(copy.expires, original.expires) == copy.expires
+        and stricter(copy.sensitive, original.sensitive) == copy.sensitive
     )
 
 
-def _land(target: Entity, facts: list[Fact]) -> list[Fact]:
+def _land(target: Entity, facts: list[Fact], access: Access = Access.ALL) -> list[Fact]:
     """Add ``facts`` to ``target``, merging copies an interrupted move left.
 
     A target fact with the same text, dates, source and supersession is such
     a copy: the pair becomes one fact keeping the higher hit count, later
-    last-seen and longer lifetime. Matching is one-to-one. Anything else is
-    appended: the same text filed separately stays a separate fact (moves
-    never similarity-merge). Returns the appended copies.
+    last-seen, longer lifetime and stricter label. Matching is one-to-one.
+    Anything else is appended: the same text filed separately stays a separate
+    fact (moves never similarity-merge), and so does a copy ``access`` can't
+    see. Returns the appended copies.
     """
     used: set[int] = set()
     by_copy: dict[tuple, list[int]] = defaultdict(list)
     for i, f in enumerate(target.facts):
-        by_copy[_copy_key(f)].append(i)
+        if access.allows(f.sensitive):
+            by_copy[_copy_key(f)].append(i)
     appended = []
     for fact in facts:
         i = next((j for j in by_copy[_copy_key(fact)] if j not in used), None)
@@ -479,13 +495,14 @@ def _land(target: Entity, facts: list[Fact]) -> list[Fact]:
             last_seen=max(filter(None, [twin.last_seen, fact.last_seen]), default=None),
             hit_count=max(twin.hit_count, fact.hit_count),
             expires=longer_lifetime(twin.expires, fact.expires),
+            sensitive=stricter(twin.sensitive, fact.sensitive),
             embedding=None,
         )
     return appended
 
 
-def _current(entity: Entity, without: set | frozenset = frozenset()) -> int:
-    return sum(1 for f in entity.facts if f.is_current and fact_key(f) not in without)
+def _current(entity: Entity, access: Access, without: set | frozenset = frozenset()) -> int:
+    return sum(1 for f in access.facts(entity.facts) if f.is_current and fact_key(f) not in without)
 
 
 # --- planning --------------------------------------------------------------

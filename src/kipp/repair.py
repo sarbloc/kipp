@@ -20,6 +20,7 @@ from typing import Protocol
 
 from qdrant_client import QdrantClient
 
+from kipp.access import stricter
 from kipp.client import WriteConflict
 from kipp.extract import parse_lead_tag
 from kipp.facts import write_entity
@@ -170,6 +171,7 @@ def _land(target: Entity, fact: Fact, embedder: EmbedderLike, now: datetime) -> 
     dupe.hit_count += fact.hit_count
     # The merged fact lives as long as the longer-lived copy: permanent wins.
     dupe.expires = longer_lifetime(dupe.expires, fact.expires)
+    dupe.sensitive = stricter(dupe.sensitive, fact.sensitive)
     dupe.last_seen = max(fact.last_seen or fact.added, dupe.last_seen or dupe.added)
     start = min(fact.valid_from or fact.added, dupe.valid_from or dupe.added)
     if start < (dupe.valid_from or dupe.added):

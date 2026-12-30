@@ -49,6 +49,7 @@ from kipp.config import (  # noqa: F401
     _xdg_config_home,
     load_config,
 )
+from kipp.access import Access, label_field, label_of
 from kipp.models import Entity, Event, Fact
 
 COLLECTION_KINDS = ["entities", "events", "decisions", "facts"]
@@ -217,6 +218,7 @@ def entity_to_point(entity: Entity, vector: list[float], rev: str | None = None)
                 "valid_from": f.valid_from,
                 "superseded_at": f.superseded_at,
                 "superseded_by": f.superseded_by,
+                **label_field(f.sensitive),
             }
             for f in entity.facts
         ],
@@ -253,6 +255,7 @@ def point_to_entity(point) -> Entity:
             valid_from=f.get("valid_from"),
             superseded_at=f.get("superseded_at"),
             superseded_by=f.get("superseded_by"),
+            sensitive=label_of(f),
         )
         for f in p.get("facts", [])
     ]
@@ -466,6 +469,7 @@ def store_event(
     session_id: str | None = None,
     profile: str | None = None,
     trigger_source: str | None = None,
+    sensitive: bool | None = None,
 ) -> None:
     """Store a raw event in the events collection of the given domain.
 
@@ -480,6 +484,7 @@ def store_event(
         "agent": agent,
         "extracted": False,
         "expires": expires,
+        **label_field(sensitive),
     }
     if run_id is not None:
         payload["run_id"] = run_id
@@ -492,6 +497,21 @@ def store_event(
 
     point = PointStruct(id=event_id, vector=vector, payload=payload)
     client.upsert(collection_name=collection_name(domain, "events"), points=[point])
+
+
+def get_event(client: QdrantClient, event_id: str, *, domain: str) -> dict | None:
+    """One event's payload, or None if it isn't there."""
+    points = client.retrieve(
+        collection_name=collection_name(domain, "events"), ids=[event_id], with_payload=True,
+    )
+    return dict(points[0].payload or {}) if points else None
+
+
+def set_event_label(client: QdrantClient, event_id: str, sensitive: bool, *, domain: str) -> None:
+    client.set_payload(
+        collection_name=collection_name(domain, "events"),
+        payload={"sensitive": sensitive}, points=[event_id],
+    )
 
 
 def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> dict[str, bool]:
@@ -657,8 +677,14 @@ def mark_event_set_aside(
     )
 
 
-def collection_stats(client: QdrantClient) -> dict[str, dict]:
-    """Get point counts and metadata for every (domain, kind) collection."""
+def collection_stats(client: QdrantClient, access: Access = Access.ALL) -> dict[str, dict]:
+    """Get point counts and metadata for every (domain, kind) collection.
+
+    A restricted ``access`` counts only what it can see, from the entities
+    themselves, so the counts don't give away that something is hidden.
+    """
+    if access.restricted:
+        return _visible_stats(client, access)
     stats: dict[str, dict] = {}
     for name in ALL_COLLECTIONS:
         if client.collection_exists(name):
@@ -666,4 +692,25 @@ def collection_stats(client: QdrantClient) -> dict[str, dict]:
             stats[name] = {"points": info.points_count}
         else:
             stats[name] = {"points": 0, "exists": False}
+    return stats
+
+
+def _visible_stats(client: QdrantClient, access: Access) -> dict[str, dict]:
+    stats: dict[str, dict] = {}
+    for domain in DOMAINS:
+        visible = [e for e in scroll_entities(client, domain=domain) if access.sees(e)]
+        decisions = sum(1 for e in visible if e.type == "decision")
+        counts = {
+            "entities": len(visible) - decisions,
+            "decisions": decisions,
+            "facts": sum(len(access.facts(e.facts)) for e in visible),
+        }
+        for kind in COLLECTION_KINDS:
+            name = collection_name(domain, kind)
+            if not client.collection_exists(name):
+                stats[name] = {"points": 0, "exists": False}
+            elif kind == "events":
+                stats[name] = {"points": client.count(name, count_filter=access.restrict(), exact=True).count}
+            else:
+                stats[name] = {"points": counts[kind]}
     return stats

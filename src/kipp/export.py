@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TextIO
 
+from kipp.access import label_field, label_of
 from kipp.client import DOMAINS
 from kipp.models import Entity, Fact
 
@@ -41,6 +42,7 @@ def _entity_record(e: Entity, domain: str) -> dict:
                 "valid_from": f.valid_from,
                 "superseded_at": f.superseded_at,
                 "superseded_by": f.superseded_by,
+                **label_field(f.sensitive),
             }
             for f in e.facts
         ],
@@ -58,8 +60,9 @@ def export_markdown(by_domain: dict[str, list[Entity]], out: TextIO) -> None:
             for f in e.facts:
                 expires = f" [expires {f.expires}]" if f.expires else ""
                 superseded = f" [superseded {f.superseded_at}]" if f.superseded_at else ""
+                label = {True: " [sensitive]", False: " [cleared]"}.get(f.sensitive, "")
                 out.write(
-                    f"- {f.text} (x{f.hit_count}, since {f.added}){expires}{superseded}\n"
+                    f"- {f.text} (x{f.hit_count}, since {f.added}){expires}{superseded}{label}\n"
                 )
             out.write("\n")
 
@@ -116,6 +119,7 @@ def import_json(data: list[dict]) -> list[tuple[str, Entity]]:
                 valid_from=f.get("valid_from"),
                 superseded_at=f.get("superseded_at"),
                 superseded_by=f.get("superseded_by"),
+                sensitive=label_of(f),
             )
             for f in item.get("facts", [])
         ]

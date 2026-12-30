@@ -49,6 +49,9 @@ didn't land, or anything already in memory (search first).
 - Tagged events can only add facts. A fact that replaces an old one always
   goes through memory_store with `supersedes`.
 
+- Pass `sensitive: true` for health, money and private details about people.
+  If unsure, mark it.
+
 Don't announce memory writes. Just make them.
 ```
 
@@ -102,6 +105,11 @@ is filed onto that entity automatically by `memory_extract`:
 - **Moving facts.** `memory_move` moves facts, by exact text, to another
   entity in the same domain, creating it as a child if it doesn't exist. Use
   it to split an entity or to fix a fact filed in the wrong place.
+- **Sensitive.** Pass `sensitive: true` for anything that shouldn't reach
+  every agent: health, money, private details about other people. Leave it
+  out when nothing about the fact is private, and pass `false` only when it's
+  known to be fine to share. It matters once some agents connect through
+  [a restricted server](mcp-clients.md#hiding-sensitive-facts).
 - **Self-contained.** Write "Alice leads the billing team", not "She leads
   it".
 - **Stable ids.** `project:billing-api` every time. A second id for the same

@@ -95,6 +95,30 @@ pipx install kipp-memory
 kipp init
 ```
 
+## Sensitive facts
+
+A fact can be marked sensitive (`sensitive: true` in `memory_store` or
+`memory_event`, `--sensitive` in the CLI) or cleared as fine to share. Each MCP
+server is then started with what it may show:
+
+| Command | Shows |
+|---------|-------|
+| `kipp mcp` | everything |
+| `kipp mcp --hide-sensitive` | everything except facts and events marked sensitive |
+| `kipp mcp --only-cleared` | only facts and events marked fine to share |
+
+The flag covers every tool, and a client can't change it. To the agent, hidden
+facts look as if they were never stored, so give the restricted server to the
+agents that shouldn't see them.
+
+**This limits an MCP server, not the machine.** Anything that can run the `kipp`
+command or reach Qdrant directly still reads everything, including an agent
+with a shell. Hidden facts can also show indirectly: an entity's
+`last_updated` changes when a hidden fact is added to it.
+
+[Labelling facts you already have](https://github.com/sarbloc/kipp/blob/main/docs/operations.md#labelling-sensitive-facts)
+is a one-off step.
+
 ## Docs
 
 | Page | What it covers |

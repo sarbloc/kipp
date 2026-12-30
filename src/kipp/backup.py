@@ -110,7 +110,7 @@ def backup_all(
                     f"{name}: downloaded sha256 {digest} != Qdrant's {snap.checksum}"
                 )
             result.collections[name] = {"points": points, "bytes": size, "sha256": digest}
-        _write_private(partial / "manifest.json", json.dumps(
+        write_private(partial / "manifest.json", json.dumps(
             {"created": now.isoformat(), "collections": result.collections}, indent=2,
         ).encode())
         partial.rename(final)
@@ -137,7 +137,7 @@ def _download(http: httpx.Client, collection: str, snapshot: str, path: Path) ->
     return sha.hexdigest(), size
 
 
-def _write_private(path: Path, data: bytes) -> None:
+def write_private(path: Path, data: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(data)

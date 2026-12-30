@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from starlette.testclient import TestClient
 
 from kipp import mcp_http, mcp_server
+from kipp.access import Access
 from kipp.cli import main
 from tests.test_mcp_server import mcp_env  # noqa: F401  (fixture)
 
@@ -340,16 +341,16 @@ def served(monkeypatch):
 
 def test_cli_stdio_unchanged(monkeypatch):
     ran = []
-    monkeypatch.setattr(mcp_server, "run", lambda: ran.append(True))
+    monkeypatch.setattr(mcp_server, "run", ran.append)
     result = CliRunner().invoke(main, ["mcp"])
     assert result.exit_code == 0, result.output
-    assert ran == [True]
+    assert ran == [Access.ALL]
 
 
 @pytest.mark.parametrize("args", [["--host", "0.0.0.0"], ["--port", "9000"], ["--no-auth"],
                                   ["--allowed-host", "kipp.lan"]])
 def test_cli_http_options_need_http(args, monkeypatch):
-    monkeypatch.setattr(mcp_server, "run", lambda: pytest.fail("stdio server started"))
+    monkeypatch.setattr(mcp_server, "run", lambda access: pytest.fail("stdio server started"))
     result = CliRunner().invoke(main, ["mcp", *args])
     assert result.exit_code == 2
     assert "need --http" in result.output
