@@ -175,7 +175,8 @@ rm labels.json
 An update that `supersedes` a sensitive fact is sensitive too, unless it says
 otherwise. Facts take the label of the event they came from. Captured
 conversation turns start with no label; one marked sensitive stays so as the
-turn grows. Backups, exports and imports keep labels.
+turn grows. When it expires, its text is deleted and a marker without text
+stays, so the turn is still sensitive if its session is resumed. Backups, exports and imports keep labels.
 
 ### Splitting an entity
 

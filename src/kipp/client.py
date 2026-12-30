@@ -558,6 +558,24 @@ def mark_events_sensitive(client: QdrantClient, event_ids: list[str], *, domain:
         )
 
 
+def replace_with_markers(
+    client: QdrantClient, events: list[tuple[str, str]], *, domain: str,
+) -> None:
+    """Overwrite events, given as ``(event id, turn id)``, with a mark on their turn.
+
+    Nothing of the text stays: the vector, made from it, is replaced too.
+    """
+    if not events:
+        return
+    coll = collection_name(domain, "events")
+    size = client.get_collection(coll).config.params.vectors.size
+    client.upsert(collection_name=coll, points=[
+        PointStruct(id=eid, vector=[1.0] + [0.0] * (size - 1),
+                    payload={"turn_id": turn, "sensitive": True, "extracted": True})
+        for eid, turn in events
+    ])
+
+
 def retired_events(client: QdrantClient, event_ids: list[str], *, domain: str) -> dict[str, bool]:
     """For each of ``event_ids`` that exists in the domain's events: retired, never resolved?
 
@@ -739,6 +757,19 @@ def collection_stats(client: QdrantClient, access: Access = Access.ALL) -> dict[
     return stats
 
 
+def _count_visible_events(client: QdrantClient, collection: str, access: Access) -> int:
+    """Reads each label rather than filter in Qdrant, which matches a list by its elements."""
+    count, offset = 0, None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection, limit=1000, offset=offset,
+            with_payload=["sensitive"], with_vectors=False,
+        )
+        count += sum(access.allows(label_of(p.payload or {})) for p in points)
+        if offset is None:
+            return count
+
+
 def _visible_stats(client: QdrantClient, access: Access) -> dict[str, dict]:
     stats: dict[str, dict] = {}
     for domain in DOMAINS:
@@ -754,7 +785,7 @@ def _visible_stats(client: QdrantClient, access: Access) -> dict[str, dict]:
             if not client.collection_exists(name):
                 stats[name] = {"points": 0, "exists": False}
             elif kind == "events":
-                stats[name] = {"points": client.count(name, count_filter=access.restrict(), exact=True).count}
+                stats[name] = {"points": _count_visible_events(client, name, access)}
             else:
                 stats[name] = {"points": counts[kind]}
     return stats

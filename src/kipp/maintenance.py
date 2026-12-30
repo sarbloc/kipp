@@ -13,8 +13,10 @@ from typing import Protocol
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointVectors
 
-from kipp.client import collection_name, point_to_entity, scroll_entities
+from kipp.access import label_of
+from kipp.client import collection_name, point_to_entity, replace_with_markers, scroll_entities
 from kipp.facts import prune_orphan_fact_points, sync_fact_points, update_entity
+from kipp.locks import domain_lock
 from kipp.models import Entity
 from kipp.merge import MAX_FACTS, build_search_text, build_vector_text, compact, drop_expired
 
@@ -26,29 +28,43 @@ class EmbedderLike(Protocol):
 def expire_events(client: QdrantClient, domain: str, now: datetime) -> int:
     """Delete events in ``domain`` whose ``expires`` timestamp has passed.
 
-    Returns the number of events deleted. Events with no ``expires`` are kept.
+    Returns the number of events expired. Events with no ``expires`` are kept.
+
+    A captured turn marked sensitive leaves a marker behind: its ids and the
+    label, no text. A session resumed later puts its last turn in the spool
+    again, and a flush would otherwise store it unlabelled.
     """
     coll = collection_name(domain, "events")
     if not client.collection_exists(coll):
         return 0
 
     expired_ids: list = []
+    marked: list[tuple[str, str]] = []  # (event id, turn id)
     offset = None
-    while True:
-        points, offset = client.scroll(
-            collection_name=coll, limit=256, offset=offset, with_payload=["expires"],
-        )
-        for p in points:
-            expires = (p.payload or {}).get("expires")
-            if expires and datetime.fromisoformat(expires) < now:
-                expired_ids.append(p.id)
-        if offset is None:
-            break
+    # From the read to the delete, so a mark set in between isn't lost.
+    with domain_lock(domain):
+        while True:
+            points, offset = client.scroll(
+                collection_name=coll, limit=256, offset=offset,
+                with_payload=["expires", "turn_id", "sensitive"],
+            )
+            for p in points:
+                payload = p.payload or {}
+                expires = payload.get("expires")
+                if not expires or datetime.fromisoformat(expires) >= now:
+                    continue
+                if label_of(payload) is True and payload.get("turn_id"):
+                    marked.append((p.id, payload["turn_id"]))
+                else:
+                    expired_ids.append(p.id)
+            if offset is None:
+                break
 
-    # Delete after the scroll completes so deletions can't shift pagination.
-    for i in range(0, len(expired_ids), 500):
-        client.delete(collection_name=coll, points_selector=expired_ids[i : i + 500])
-    return len(expired_ids)
+        # Write after the scroll completes so deletions can't shift pagination.
+        replace_with_markers(client, marked, domain=domain)
+        for i in range(0, len(expired_ids), 500):
+            client.delete(collection_name=coll, points_selector=expired_ids[i : i + 500])
+    return len(expired_ids) + len(marked)
 
 
 def expire_facts(

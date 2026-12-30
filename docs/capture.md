@@ -197,7 +197,8 @@ model.
   strip early. The rest of that block is kept as dialogue.
 - **Removing captures:**
   - delete `spool.jsonl` to drop what hasn't been flushed;
-  - flushed turns expire with the events (`kipp expire`);
+  - flushed turns expire with the events (`kipp expire`); one marked sensitive
+    leaves a marker without its text;
   - to remove them sooner, delete them from the events collections, which
     carry `source: "capture"`.
 

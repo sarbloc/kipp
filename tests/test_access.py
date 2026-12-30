@@ -11,6 +11,7 @@ import json
 import re
 import threading
 from collections import Counter
+from datetime import datetime
 
 import pytest
 from click.testing import CliRunner
@@ -19,6 +20,7 @@ from starlette.testclient import TestClient
 from kipp import cli as cli_mod
 from kipp import facts as facts_mod
 from kipp import flush as flush_mod
+from kipp import maintenance as maintenance_mod
 from kipp import mcp_http, mcp_server
 from kipp import split as split_mod
 from kipp.access import Access, inherited, label_of, stricter
@@ -598,10 +600,11 @@ def test_label_apply_again_finishes_an_interrupted_one(mcp_env, embedder, monkey
     assert point_labels() == [True]
 
 
+@pytest.mark.parametrize("label", ["true", [], [False], [True, False]])
 @pytest.mark.parametrize("access", [Access.HIDE_SENSITIVE, Access.ONLY_CLEARED])
-def test_an_unreadable_label_is_not_counted(access, mcp_env):  # noqa: F811
+def test_an_unreadable_label_is_not_counted(access, label, mcp_env):  # noqa: F811
     event = mcp_server.memory_event("Bo resigned.")["id"]
-    mcp_env.set_payload("events", {"sensitive": "true"}, points=[event])
+    mcp_env.set_payload("events", {"sensitive": label}, points=[event])
     token = mcp_server._access.set(access)
     try:
         assert mcp_server.memory_stats()["events"]["points"] == 0
@@ -618,7 +621,7 @@ def _restricted_resolve(event):
 
 
 @pytest.mark.parametrize("operation", [
-    "move", "repair", "flush", "label", "import", "store", "replace", "cli store", "resolve",
+    "move", "repair", "flush", "label", "import", "store", "replace", "cli store", "resolve", "expire",
 ])
 def test_copying_and_labelling_wait_for_each_other(
     operation, mcp_env, cli_env, embedder, monkeypatch, tmp_path,  # noqa: F811
@@ -648,11 +651,12 @@ def test_copying_and_labelling_wait_for_each_other(
         "replace": lambda: mcp_server.memory_store("person", "bo", "Bo is well", supersedes="Bo is ill"),
         "cli store": lambda: _cli(*store),
         "resolve": lambda: _restricted_resolve(event),
+        "expire": lambda: maintenance_mod.expire_events(mcp_env, "shared", datetime(2999, 1, 1)),
     }[operation]
     read = []
     for module, name in [
         (split_mod, "get_entity"), (cli_mod, "scroll_entities"), (flush_mod, "sensitive_turns"),
-        (facts_mod, "get_entity"), (mcp_server, "get_event"),
+        (facts_mod, "get_entity"), (mcp_server, "get_event"), (maintenance_mod, "label_of"),
     ]:
         real = getattr(module, name)
         monkeypatch.setattr(module, name, lambda *a, real=real, **k: (read.append(1), real(*a, **k))[1])

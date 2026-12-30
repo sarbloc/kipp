@@ -17,6 +17,7 @@ from kipp.client import (
     set_event_label,
 )
 from kipp.flush import flush_spool, naive_utc, version_id
+from kipp.maintenance import expire_events
 
 NOW = datetime(2026, 11, 28, 8, 0, 0)
 
@@ -265,6 +266,31 @@ def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(
     flush_spool(cli_env, no_embedder, now=NOW)
 
     assert event(cli_env, rec(1, V2))["sensitive"] is True
+
+
+def test_a_marked_turn_stays_so_after_it_expired(cli_env, embedder):
+    def flushed(text):
+        spool(rec(1, text), rec(2))
+        return flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+
+    flushed(V1)
+    eid = version_id(rec(1)["id"], V1)
+    assert set_event_label(cli_env, eid, True, was=None, domain="shared")
+    vector = cli_env.retrieve("events", [eid], with_vectors=True)[0].vector
+
+    assert expire_events(cli_env, "shared", NOW + timedelta(days=31)) == 2
+    assert expire_events(cli_env, "shared", NOW + timedelta(days=99)) == 0
+
+    (left,) = cli_env.scroll("events", with_vectors=True)[0]  # the unmarked turn is gone
+    assert left.payload == {"turn_id": rec(1)["id"], "sensitive": True, "extracted": True}
+    assert left.vector != vector and get_unextracted_events(cli_env) == []
+
+    # The session is resumed: the same turn again, then longer.
+    assert flushed(V1).written == 1  # only the other turn
+    assert "text" not in event(cli_env, rec(1, V1))
+    flushed(V2)
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
+    assert "sensitive" not in event(cli_env, rec(2))
 
 
 def test_empty_or_missing_spool_never_loads_the_model(cli_env):
