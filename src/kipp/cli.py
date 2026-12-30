@@ -4,6 +4,7 @@ import os
 import shlex
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -43,6 +44,7 @@ from kipp.client import (
 from kipp.extract import MATCH_THRESHOLD
 from kipp.maintenance import compact_domain, expire_events, expire_facts, reindex_domain
 from kipp.facts import update_entity
+from kipp.locks import domain_lock, label_lock
 from kipp.merge import (
     SPLIT_THRESHOLD,
     current_fact_count,
@@ -195,10 +197,11 @@ def store(
         return merge(existing, [new_fact], embedder, now=now)
 
     try:
-        merged = update_entity(
-            client, embedder, full_id, change, domain=domain,
-            create=lambda: Entity(id=full_id, type=entity_type),
-        )
+        with label_lock(domain, sensitive, supersedes):
+            merged = update_entity(
+                client, embedder, full_id, change, domain=domain,
+                create=lambda: Entity(id=full_id, type=entity_type),
+            )
     except WriteError as exc:
         raise click.ClickException(str(exc))
     if merged is None:
@@ -923,10 +926,11 @@ def import_cmd(file: str, domain: str):
             return merge(existing, [replace(f) for f in entity.facts], embedder, now=now)
 
         try:
-            written = update_entity(
-                client, embedder, entity.id, change, domain=d,
-                create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
-            )
+            with domain_lock(d):  # a record can mark a fact already stored
+                written = update_entity(
+                    client, embedder, entity.id, change, domain=d,
+                    create=lambda entity=entity: Entity(id=entity.id, type=entity.type),
+                )
         except WriteError as exc:
             this = (f"{entity.id} may have been imported: check it" if isinstance(exc, WriteUnconfirmed)
                     else f"{entity.id} was not imported")
@@ -966,34 +970,36 @@ def repair(domain: str, apply_changes: bool):
     now = datetime.utcnow()
 
     for d in DOMAINS if domain == "all" else [domain]:
-        entities = scroll_entities(client, domain=d)
-        plan = plan_repair(entities)
-        moves_by_pair = Counter((m.source_id, m.target_id) for m in plan.moves)
-        click.echo(
-            f"[{d}] {len(plan.moves)} facts to move, "
-            f"{sum(plan.missing_targets.values())} with a missing target, "
-            f"{sum(plan.untagged_extracted.values())} untagged extracted."
-        )
-        for (src, dst), n in moves_by_pair.most_common():
-            click.echo(f"  move {n:>4}  {src} -> {dst}")
-        for tag, n in plan.missing_targets.most_common():
-            click.echo(f"  missing {n:>4}  {tag}")
-        for eid, n in plan.untagged_extracted.most_common(10):
-            click.echo(f"  untagged {n:>4}  {eid}")
-        if apply_changes and plan.moves:
-            try:
-                rewritten = apply_repair(client, embedder, d, entities, plan, now)
-            except WriteUnconfirmed as exc:
-                raise click.ClickException(
-                    f"{exc}: stopped; a fact may be on both entities. Check it before "
-                    "re-running repair"
-                )
-            except WriteError as exc:
-                raise click.ClickException(
-                    f"{exc}: stopped before losing anything (a fact may be on both "
-                    "entities); re-run repair to finish"
-                )
-            click.echo(f"  applied: {rewritten} entities rewritten")
+        # From the read to the write: it copies facts as they were read.
+        with domain_lock(d) if apply_changes else nullcontext():
+            entities = scroll_entities(client, domain=d)
+            plan = plan_repair(entities)
+            moves_by_pair = Counter((m.source_id, m.target_id) for m in plan.moves)
+            click.echo(
+                f"[{d}] {len(plan.moves)} facts to move, "
+                f"{sum(plan.missing_targets.values())} with a missing target, "
+                f"{sum(plan.untagged_extracted.values())} untagged extracted."
+            )
+            for (src, dst), n in moves_by_pair.most_common():
+                click.echo(f"  move {n:>4}  {src} -> {dst}")
+            for tag, n in plan.missing_targets.most_common():
+                click.echo(f"  missing {n:>4}  {tag}")
+            for eid, n in plan.untagged_extracted.most_common(10):
+                click.echo(f"  untagged {n:>4}  {eid}")
+            if apply_changes and plan.moves:
+                try:
+                    rewritten = apply_repair(client, embedder, d, entities, plan, now)
+                except WriteUnconfirmed as exc:
+                    raise click.ClickException(
+                        f"{exc}: stopped; a fact may be on both entities. Check it before "
+                        "re-running repair"
+                    )
+                except WriteError as exc:
+                    raise click.ClickException(
+                        f"{exc}: stopped before losing anything (a fact may be on both "
+                        "entities); re-run repair to finish"
+                    )
+                click.echo(f"  applied: {rewritten} entities rewritten")
 
     if not apply_changes:
         click.echo("DRY-RUN: nothing written. Pass --apply to move facts.")

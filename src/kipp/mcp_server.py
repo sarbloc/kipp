@@ -20,6 +20,7 @@ import functools
 import threading
 import uuid
 from collections.abc import Callable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -46,6 +47,7 @@ from kipp.client import (
 )
 from kipp.extract import MATCH_THRESHOLD
 from kipp.facts import update_entity
+from kipp.locks import domain_lock, label_lock
 from kipp.merge import (
     compact,
     current_fact_count,
@@ -289,10 +291,11 @@ def memory_store(
         )
         return merge(existing, [new_fact], embedder, now=now, access=access)
 
-    merged = update_entity(
-        client, embedder, full_id, change, domain=domain,
-        create=lambda: Entity(id=full_id, type=entity_type),
-    )
+    with label_lock(domain, label, supersedes):
+        merged = update_entity(
+            client, embedder, full_id, change, domain=domain,
+            create=lambda: Entity(id=full_id, type=entity_type),
+        )
     if merged is None:
         raise ValueError(f"{full_id} was deleted while storing this fact; store it again to re-create it")
 
@@ -632,13 +635,14 @@ def memory_event_resolve(
     _validate_domain(domain)
     client = get_client()
     access = _access.get()
-    if access.restricted:
-        event = get_event(client, event_id, domain=domain)
-        if event is None or not access.allows(label_of(event)):
-            raise ValueError(f"event {event_id} not found in domain {domain!r}")
-    mark_event_extracted(
-        client, event_id, domain=domain, resolved_into=created_entity_id,
-    )
+    with domain_lock(domain) if access.restricted else nullcontext():
+        if access.restricted:
+            event = get_event(client, event_id, domain=domain)
+            if event is None or not access.allows(label_of(event)):
+                raise ValueError(f"event {event_id} not found in domain {domain!r}")
+        mark_event_extracted(
+            client, event_id, domain=domain, resolved_into=created_entity_id,
+        )
     return {"resolved": event_id, "created_entity_id": created_entity_id}
 
 

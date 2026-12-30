@@ -460,19 +460,19 @@ def test_extraction_holds_domain_lock(monkeypatch):
     log = []
 
     @contextmanager
-    def fake_lock(name):
-        log.append(("lock", name))
+    def fake_lock(domain):
+        log.append(("lock", domain))
         yield
-        log.append(("unlock", name))
+        log.append(("unlock", domain))
 
     def fake_fetch(client, *, since, domain):
         log.append(("fetch", domain))
         return []
 
-    monkeypatch.setattr(pipeline, "host_lock", fake_lock)
+    monkeypatch.setattr(pipeline, "domain_lock", fake_lock)
     monkeypatch.setattr(pipeline, "get_unextracted_events", fake_fetch)
     pipeline.run_extraction(None, None, domain="dev")
-    assert log == [("lock", "extract-dev"), ("fetch", "dev"), ("unlock", "extract-dev")]
+    assert log == [("lock", "dev"), ("fetch", "dev"), ("unlock", "dev")]
 
 
 class _RacingClient:

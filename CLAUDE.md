@@ -58,6 +58,7 @@ Entity writes are conditional (compare-and-set): each entity point carries a `re
 | `config.py` | Config resolution and `DOMAINS`, standard library only (re-exported by `client.py`) |
 | `client.py` | Qdrant client wrapper, collection initialization, domain-aware CRUD |
 | `access.py` | What a restricted MCP server may see: `Access` (`ALL`, `HIDE_SENSITIVE`, `ONLY_CLEARED`) and the `sensitive` label rules (#97). A new tool must filter by `_access` in `mcp_server.py` and have cases in `tests/test_access.py` |
+| `locks.py` | Host-wide locks. Hold `domain_lock` from read to write in anything that copies stored text to another record or changes a `sensitive` label |
 | `labels.py` | `kipp label-plan` / `label-apply`: sort stored facts into sensitive and fine to share |
 | `embedder.py` | sentence-transformers wrapper |
 | `models.py` | Dataclasses: Fact, Entity, Event |

@@ -57,6 +57,7 @@ from kipp.client import (
     upsert_event_points,
 )
 from kipp.config import DOMAINS, EVENT_TTL_DAYS
+from kipp.locks import domain_lock
 
 log = logging.getLogger("kipp.flush")
 
@@ -162,6 +163,10 @@ class _Writer:
 
     def _write(self, domain: str) -> None:
         batch, self._pending[domain] = self._pending[domain], []
+        with domain_lock(domain):
+            self._write_batch(domain, batch)
+
+    def _write_batch(self, domain: str, batch: list[dict]) -> None:
         ids = {r["id"]: version_id(r["id"], r["text"]) for r in batch}
         # A turn marked sensitive stays so as it grows into new versions.
         marked = sensitive_turns(self._client, list(ids), domain=domain)
@@ -179,21 +184,20 @@ class _Writer:
             upsert_event_points(self._client, points, domain=domain)
             self._result.written += len(todo)
             self._result.domains[domain] += len(todo)
-        requeue_events(self._client, revived, domain=domain)
-        self._result.requeued += len(revived)
-        # The current versions are queued first, then the others retired: a
-        # failure in between leaves both queued (a duplicate to consolidate),
-        # never neither.
         current = set(ids.values())
         older = unextracted_event_ids_by(self._client, "turn_id", list(ids), domain=domain)
         superseded = {eid: ids[tid] for eid, tid in older if eid not in current and tid in ids}
+        # The versions that become current without being written above: requeued
+        # ones, and one an interrupted flush wrote before its turn was marked.
+        # An unchanged turn is neither, so clearing it by hand sticks.
+        kept = set(revived) | set(superseded.values())
+        mark_events_sensitive(self._client, sorted({ids[t] for t in marked} & kept), domain=domain)
+        # The current versions are queued first, then the others retired: a
+        # failure in between leaves both queued (a duplicate to consolidate),
+        # never neither.
+        requeue_events(self._client, revived, domain=domain)
+        self._result.requeued += len(revived)
         mark_events_superseded(self._client, superseded, domain=domain)
-        # Again, for a requeued version and for a mark set on the old version
-        # while this ran. None can follow: retired events aren't labelled.
-        marked = sensitive_turns(self._client, list(ids), domain=domain)
-        queued = {ids[r["id"]] for r in todo} | set(revived)
-        mark_events_sensitive(
-            self._client, sorted({ids[t] for t in marked} & queued), domain=domain)
         self._result.superseded += len(superseded)
 
 

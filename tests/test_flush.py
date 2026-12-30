@@ -148,7 +148,7 @@ def test_changed_turn_retires_the_unconsolidated_older_version(cli_env, embedder
     assert queued == {version_id(rec(1)["id"], V2), version_id(rec(2)["id"], rec(2)["text"])}
 
 
-def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder, monkeypatch):
+def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder):
     def flushed(text):
         spool(rec(1, text), rec(2))
         flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
@@ -158,14 +158,8 @@ def test_a_turn_marked_sensitive_stays_so_as_it_changes(cli_env, embedder, monke
         assert set_event_label(cli_env, version_id(rec(1)["id"], text), sensitive, was=was, domain="shared")
 
     assert flushed(V1) == "absent"
-    # Marked while the flush that replaces it is running.
-    real = flush.upsert_event_points
-    def upsert(*a, **k):
-        label(V1, True, None)
-        real(*a, **k)
-    monkeypatch.setattr(flush, "upsert_event_points", upsert)
+    label(V1, True, None)
     assert flushed(V2) is True
-    monkeypatch.setattr(flush, "upsert_event_points", real)
     assert flushed(V2 + " and more") is True
     assert flushed(V1) is True  # rewound
     label(V1, False, True)
@@ -248,6 +242,24 @@ def test_a_failed_retirement_is_finished_by_the_next_flush(cli_env, embedder, mo
     assert (r.unchanged, r.superseded) == (1, 1)
     (left,) = get_unextracted_events(cli_env)
     assert left["text"] == V2
+
+
+def test_a_mark_set_after_an_interrupted_flush_reaches_the_new_version(cli_env, embedder, monkeypatch):
+    spool(rec(1, V1))
+    flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    spool(rec(1, V2))
+
+    def boom(*a, **k):
+        raise RuntimeError("qdrant went away")
+
+    with monkeypatch.context() as m, pytest.raises(RuntimeError):
+        m.setattr(flush, "mark_events_superseded", boom)
+        flush_spool(cli_env, CountingEmbedder(embedder), now=NOW)
+    assert set_event_label(cli_env, version_id(rec(1)["id"], V1), True, was=None, domain="shared")
+
+    flush_spool(cli_env, no_embedder, now=NOW)
+
+    assert event(cli_env, rec(1, V2))["sensitive"] is True
 
 
 def test_empty_or_missing_spool_never_loads_the_model(cli_env):

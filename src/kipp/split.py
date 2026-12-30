@@ -29,7 +29,7 @@ from qdrant_client import QdrantClient
 from kipp.access import Access, stricter
 from kipp.client import WriteConflict, get_entity, list_children
 from kipp.facts import sync_until_stable, write_entity
-from kipp.locks import host_lock
+from kipp.locks import domain_lock, host_lock
 from kipp.merge import longer_lifetime
 from kipp.models import Entity, Fact
 
@@ -246,7 +246,7 @@ def move_facts(
     if not apply:
         return _move(client, embedder, source_id, target_id, target_type, texts,
                      domain=domain, now=now, apply=False, related=related, access=access)
-    with move_lock(domain):
+    with move_lock(domain), domain_lock(domain):
         return _move(client, embedder, source_id, target_id, target_type, texts,
                      domain=domain, now=now, apply=True, related=related, access=access)
 

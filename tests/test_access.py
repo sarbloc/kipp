@@ -16,7 +16,11 @@ import pytest
 from click.testing import CliRunner
 from starlette.testclient import TestClient
 
+from kipp import cli as cli_mod
+from kipp import facts as facts_mod
+from kipp import flush as flush_mod
 from kipp import mcp_http, mcp_server
+from kipp import split as split_mod
 from kipp.access import Access, inherited, label_of, stricter
 from kipp.cli import main
 from kipp.client import (
@@ -29,9 +33,10 @@ from kipp.client import (
 )
 from kipp.facts import fact_point_id, write_entity
 from kipp.labels import apply_labels, plan_labels
-from kipp.locks import host_lock
+from kipp.locks import domain_lock
 from kipp.models import Entity, Fact
 from kipp.search import search_entities
+from tests.test_flush import rec, spool
 from tests.test_mcp_http import BASE, TOKEN, _call, _post, _rpc
 from tests.test_mcp_server import mcp_env  # noqa: F401  (fixture)
 
@@ -549,7 +554,7 @@ def test_label_apply_waits_for_extraction_and_refuses_what_it_processed(mcp_env,
     plan["entries"] = [e for e in plan["entries"] if e.get("event") == event]
     results = []
     worker = threading.Thread(target=lambda: results.append(apply_labels(mcp_env, embedder, plan, apply=True)))
-    with host_lock("extract-shared"):  # an extraction in progress, which has read the event
+    with domain_lock("shared"):  # an extraction in progress, which has read the event
         worker.start()
         worker.join(0.3)
         assert worker.is_alive()
@@ -558,6 +563,78 @@ def test_label_apply_waits_for_extraction_and_refuses_what_it_processed(mcp_env,
     (_, reason), = results[0].refused
     assert "processed after the plan was made" in reason and results[0].sensitive == 0
     assert "sensitive" not in get_event(mcp_env, event, domain="shared")
+
+
+def _restricted_resolve(event):
+    token = mcp_server._access.set(Access.HIDE_SENSITIVE)
+    try:
+        mcp_server.memory_event_resolve(event)
+    finally:
+        mcp_server._access.reset(token)
+
+
+@pytest.mark.parametrize("operation", [
+    "move", "repair", "flush", "label", "import", "store", "replace", "cli store", "resolve",
+])
+def test_copying_and_labelling_wait_for_each_other(
+    operation, mcp_env, cli_env, embedder, monkeypatch, tmp_path,  # noqa: F811
+):
+    """Each holds the domain's lock from the read to the write, or a copy could miss a label."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setattr(cli_mod, "get_client", lambda *a, **k: mcp_env)
+    write_entity(mcp_env, Entity(id="person:bo", type="person", facts=[
+        _fact("Bo is ill", None),
+        Fact(text="[person:al] Al resigned", added=DAY, source="extract", last_seen=DAY),
+    ]), embedder, domain="shared")
+    write_entity(mcp_env, Entity(id="person:al", type="person", facts=[]), embedder, domain="shared")
+    event = mcp_server.memory_event("Bo resigned.")["id"]
+    plan = {"entries": [{"domain": "shared", "entity": "person:bo", "text": "Bo is ill",
+                         "label": None, "sensitive": True}]}
+    exported = tmp_path / "export.json"
+    exported.write_text(_cli("export"))
+    spool(rec(1, "Bo is ill"))
+    store = ["store", "--type", "person", "--id", "bo", "--content", "Bo is ill", "--sensitive"]
+    run = {
+        "move": lambda: mcp_server.memory_move("person:bo", "person:bo-health", ["Bo is ill"]),
+        "repair": lambda: _cli("repair", "--domain", "shared", "--apply"),
+        "flush": lambda: flush_mod.flush_spool(mcp_env, lambda: embedder),
+        "label": lambda: apply_labels(mcp_env, embedder, plan, apply=True),
+        "import": lambda: _cli("import", str(exported)),
+        "store": lambda: mcp_server.memory_store("person", "bo", "Bo is ill", sensitive=True),
+        "replace": lambda: mcp_server.memory_store("person", "bo", "Bo is well", supersedes="Bo is ill"),
+        "cli store": lambda: _cli(*store),
+        "resolve": lambda: _restricted_resolve(event),
+    }[operation]
+    read = []
+    for module, name in [
+        (split_mod, "get_entity"), (cli_mod, "scroll_entities"), (flush_mod, "sensitive_turns"),
+        (facts_mod, "get_entity"), (mcp_server, "get_event"),
+    ]:
+        real = getattr(module, name)
+        monkeypatch.setattr(module, name, lambda *a, real=real, **k: (read.append(1), real(*a, **k))[1])
+    errors = []
+
+    def work():
+        try:
+            run()
+        except BaseException as exc:  # reported by the main thread
+            errors.append(exc)
+
+    worker = threading.Thread(target=work)
+    with domain_lock("shared"):
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive() and not read
+    worker.join(10)
+    assert not worker.is_alive() and not errors and read
+
+
+def test_an_ordinary_store_does_not_wait_for_an_extraction(mcp_env):  # noqa: F811
+    worker = threading.Thread(target=lambda: mcp_server.memory_store("person", "bo", "Bo likes tea"))
+    with domain_lock("shared"):
+        worker.start()
+        worker.join(10)
+        assert not worker.is_alive()
 
 
 def test_an_event_label_is_only_replaced_if_it_is_the_one_expected(mcp_env):  # noqa: F811

@@ -1,5 +1,6 @@
 """Conditional entity writes: a write from a stale read is refused, never applied."""
 
+import contextlib
 import uuid
 from datetime import datetime
 
@@ -229,6 +230,8 @@ def test_extraction_does_not_resurrect_an_entity_deleted_mid_run(client, embedde
 
 
 def test_a_landed_write_followed_before_its_read_back_is_not_reapplied(client, embedder, monkeypatch):
+    # As from another host, which doesn't share this one's lock.
+    monkeypatch.setattr(mcp_server, "label_lock", lambda *a: contextlib.nullcontext())
     mcp_server.memory_store("person", "alice", "Lives in London.")
     real, state = client.upsert, {"raced": False}
 
@@ -753,3 +756,8 @@ def test_the_requeue_script_replays_repair_on_snapshot_entities(client, embedder
     assert all(e.rev == "" for e in snapshot)
     # Absorbed into bob's matching fact; before the fix every replay write was a stale update.
     assert mod.repair_absorbers(snapshot, embedder, NOW) == {("person:bob", "Plays chess.", "2026-11-01")}
+
+    fact = bob.facts[0]
+    assert "sensitive" not in mod.event_point("shared", bob, fact, [0.0], NOW).payload
+    fact.sensitive = True
+    assert mod.event_point("shared", bob, fact, [0.0], NOW).payload["sensitive"] is True

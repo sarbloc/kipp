@@ -25,7 +25,7 @@ from kipp.client import (
     set_event_label,
 )
 from kipp.facts import EmbedderLike, update_entity
-from kipp.locks import host_lock
+from kipp.locks import domain_lock
 from kipp.models import Entity
 
 
@@ -125,7 +125,8 @@ def apply_labels(
             return entity if any(state == "write" for _, state in outcome) else None
 
         if apply:
-            written = update_entity(client, embedder, entity_id, change, domain=domain)
+            with domain_lock(domain):
+                written = update_entity(client, embedder, entity_id, change, domain=domain)
             if written is None:  # nothing to write, or deleted while writing
                 outcome = [(e, "not found" if s == "write" else s) for e, s in outcome]
         else:
@@ -140,7 +141,7 @@ def apply_labels(
             _count(result, e, _event_state(client, e))
             continue
         # Extraction reads an event's label, then writes its facts with it.
-        with host_lock(f"extract-{e['domain']}"):
+        with domain_lock(e["domain"]):
             state = _event_state(client, e)
             if state == "write" and not set_event_label(
                 client, e["event"], e["sensitive"], was=e["label"], domain=e["domain"],

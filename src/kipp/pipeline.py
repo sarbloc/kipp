@@ -41,7 +41,7 @@ from kipp.extract import (
     extract_events_with_index,
 )
 from kipp.facts import update_entity_outcome
-from kipp.locks import host_lock
+from kipp.locks import domain_lock
 from kipp.merge import merge
 from kipp.models import Entity, Fact
 
@@ -109,7 +109,7 @@ def run_extraction(
     # One extraction per domain at a time, across processes and threads: two
     # runs fetching the same pending event would both apply it, since it's
     # only marked extracted once all its writes land.
-    with host_lock(f"extract-{domain}"):
+    with domain_lock(domain):
         return _run_extraction(
             client, embedder, domain=domain, since=since, batch_size=batch_size,
             threshold=threshold, now=now, progress=progress, match_untagged=match_untagged,
