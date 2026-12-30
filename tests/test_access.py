@@ -238,6 +238,19 @@ def test_the_seed_would_leak_without_a_restriction(tool, embedder, monkeypatch):
     assert differs
 
 
+def test_restricted_keyword_search_covers_visible_facts_only(mcp_env, embedder, monkeypatch):  # noqa: F811
+    _seed(mcp_env, embedder, True, hidden=True)
+    monkeypatch.setattr("kipp.search.search_facts", lambda *a, **k: {})
+
+    def found(query, **kw):
+        return [(r.entity.id, r.score) for r in search_entities(
+            mcp_env, query, embedder, access=Access.HIDE_SENSITIVE, **kw)]
+
+    assert found("AUTH manages?") == [("person:alice", 0.5)]
+    assert found("auth", entity_type="tool") == []
+    assert found("quokka") == found("auth quokka") == found("?") == []
+
+
 def test_search_checks_hits_against_the_entity(mcp_env, embedder, raw_upsert):  # noqa: F811
     """A fact just marked sensitive can still have its old, unlabelled search point."""
     mcp_server.memory_store("person", "bo", "Bo likes tea")

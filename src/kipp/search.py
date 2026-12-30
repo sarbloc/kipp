@@ -17,10 +17,13 @@ from qdrant_client.models import (
 )
 
 from kipp.access import Access
-from kipp.client import collection_name, entity_point_id, point_to_entity
+from kipp.client import collection_name, entity_point_id, point_to_entity, scroll_entities
 from kipp.facts import FACT_FETCH, search_facts
-from kipp.merge import fact_score
+from kipp.merge import build_search_text, fact_score
 from kipp.models import Entity
+
+
+KEYWORD_SCORE = 0.5  # flat score of a keyword-only match
 
 
 class EmbedderLike(Protocol):
@@ -126,11 +129,10 @@ def search_entities(
     be found by a fact that has since been replaced, but its ranking is still
     not a full historical view (issue #25).
 
-    A restricted ``access`` returns only facts it can see, and searches fact
-    points alone. An entity's vector and keyword text are built from all its
-    current facts, so using them, or skipping them just for the entities that
-    hide something, would show in the scores. It finds nothing in a domain
-    without a facts collection.
+    A restricted ``access`` returns only facts it can see, and doesn't use
+    entity vectors: they're built from all the current facts, so using them, or
+    skipping them just for the entities that hide something, would show in the
+    scores. The keyword match is redone on the visible facts (``_visible_text_search``).
     """
     query_vector = embedder.embed(query)
 
@@ -176,10 +178,13 @@ def search_entities(
         current_only=as_of is None, limit=max(FACT_FETCH, fetch_limit), access=access,
     )
 
-    if not access.restricted:
-        for sr in _text_search(client, query, search_filter, fetch_limit, domain=domain):
-            if sr.entity.id not in results_map:
-                results_map[sr.entity.id] = sr
+    if access.restricted:
+        text_results = _visible_text_search(client, query, entity_type, domain=domain, access=access)
+    else:
+        text_results = _text_search(client, query, search_filter, fetch_limit, domain=domain)
+    for sr in text_results:
+        if sr.entity.id not in results_map:
+            results_map[sr.entity.id] = sr
 
     # After the keyword fallback, so a keyword-only hit keeps its flat score
     # when its best fact scores lower.
@@ -281,9 +286,28 @@ def _text_search(
         )
         for p in points:
             entity = point_to_entity(p)
-            results.append(SearchResult(entity=entity, score=0.5))
+            results.append(SearchResult(entity=entity, score=KEYWORD_SCORE))
 
     return results
+
+
+def _visible_text_search(
+    client: QdrantClient, query: str, entity_type: str | None, *, domain: str, access: Access,
+) -> list[SearchResult]:
+    """``_text_search`` as if hidden facts weren't stored: every query word
+    must be in the search text the visible facts alone would give.
+
+    Reads the whole domain, since the stored text and its index include hidden
+    facts; at hundreds of entities that takes a few hundred milliseconds.
+    """
+    wanted = set(_WORD.findall(query.lower()))
+    if not wanted:
+        return []
+    visible = map(access.public, scroll_entities(client, entity_type=entity_type, domain=domain))
+    return [
+        SearchResult(entity=e, score=KEYWORD_SCORE) for e in visible
+        if e is not None and wanted <= set(_WORD.findall(build_search_text(e).lower()))
+    ]
 
 
 def format_results(results: list[SearchResult]) -> str:
